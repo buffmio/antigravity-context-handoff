@@ -719,6 +719,98 @@ class TestHandoffEvidence(unittest.TestCase):
             self.assertEqual(interval_data["usage"]["total_tokens"], 550)
             self.assertIsNone(interval_data["savings_percent"])
 
+            # Negative tests for --require-handshake-verified:
+            # 1) No handshake receipt at all
+            no_handshake_transcript = (
+                Path(tmp)
+                / "brain"
+                / "conv-no-hs"
+                / ".system_generated"
+                / "logs"
+                / "transcript.jsonl"
+            )
+            _write_jsonl(
+                no_handshake_transcript,
+                [
+                    {
+                        "step_index": 0,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-12-02T10:00:00Z",
+                        "input_tokens": 100,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 20,
+                    }
+                ],
+            )
+            res_no_hs = subprocess.run(
+                [
+                    sys.executable,
+                    str(script_path),
+                    "snapshot",
+                    str(no_handshake_transcript),
+                    "--require-handshake-verified",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+            self.assertNotEqual(res_no_hs.returncode, 0)
+
+            # 2) Only DESTINATION_VERIFIED (verify-destination without report-handshake)
+            dest_only_transcript = (
+                Path(tmp)
+                / "brain"
+                / "conv-dest-only"
+                / ".system_generated"
+                / "logs"
+                / "transcript.jsonl"
+            )
+            _write_jsonl(
+                dest_only_transcript,
+                [
+                    {
+                        "step_index": 0,
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-12-02T10:00:00Z",
+                        "input_tokens": 100,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 20,
+                        "tool_calls": [
+                            {
+                                "name": "run_command",
+                                "args": {"CommandLine": "python3 handoff_cli.py verify-destination"},
+                            }
+                        ],
+                    },
+                    {
+                        "step_index": 1,
+                        "type": "GENERIC",
+                        "created_at": "2026-12-02T10:00:01Z",
+                        "content": json.dumps(
+                            {
+                                "command": "verify-destination",
+                                "lifecycle_state": "DESTINATION_VERIFIED",
+                                "valid": True,
+                            },
+                            indent=2,
+                        ),
+                    },
+                ],
+            )
+            res_dest_only = subprocess.run(
+                [
+                    sys.executable,
+                    str(script_path),
+                    "snapshot",
+                    str(dest_only_transcript),
+                    "--require-handshake-verified",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+            self.assertNotEqual(res_dest_only.returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
