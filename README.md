@@ -36,7 +36,7 @@ For full interactive orchestration, invoke the `context-handoff` skill or use on
 
 ## Honest Measurement Statement
 
-All token accounting uses `accounting_basis: "antigravity.transcript.planner_response.v1"`, separating real current-window occupancy (`input + cache_read` on the latest `PLANNER_RESPONSE`) from cumulative session totals (`total_input_tokens`, `total_output_tokens`, `total_cache_read_tokens`, `total_thinking_tokens`). `savings_percent` remains `null` unless a comparable controlled baseline is explicitly supplied.
+All token accounting uses `accounting_basis: "antigravity.transcript.planner_response.v1"`, separating real current-window occupancy (`input_tokens + cache_read_tokens` on the latest `PLANNER_RESPONSE`) from cumulative `usage` totals (`input_tokens`, `cached_input_tokens`, `uncached_input_tokens`, `output_tokens`, `total_tokens`). `savings_percent` remains `null` (`savings_status: "unproven: no equivalent accepted-work control"`).
 
 ## Known Antigravity Boundaries
 

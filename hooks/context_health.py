@@ -145,6 +145,7 @@ def _tail_transcript(transcript_path: Path, state: dict[str, Any]) -> None:
             byte_offset = state["byte_offset"]
             if file_size < byte_offset:
                 byte_offset = 0
+                state["byte_offset"] = 0
                 state["last_step_index"] = None
             if file_size == byte_offset:
                 return
@@ -165,7 +166,7 @@ def _tail_transcript(transcript_path: Path, state: dict[str, Any]) -> None:
     state["byte_offset"] = byte_offset + last_nl + 1
 
     text = complete_bytes.decode("utf-8", errors="replace")
-    for raw_line in text.splitlines():
+    for raw_line in text.split("\n"):
         stripped = raw_line.strip()
         if not stripped:
             continue
@@ -325,8 +326,8 @@ def _handle_pre_invocation(payload: dict[str, Any], conv_id: str) -> dict[str, A
         state, has_existing_state = _normalize_state(current, now_iso)
         prev_hash = state["last_user_input_hash"]
         is_new_turn = has_existing_state and (
-            (bool(input_hash) and input_hash != prev_hash)
-            or (not input_hash and invocation_num == 1)
+            invocation_num == 1
+            or (bool(input_hash) and input_hash != prev_hash)
         )
 
         if isinstance(model_name, str) and model_name.strip():
@@ -356,7 +357,8 @@ def _handle_pre_invocation(payload: dict[str, Any], conv_id: str) -> dict[str, A
             state["last_level"] = 0
             state["turns_since_notice"] = 0
 
-        state["last_user_input_hash"] = input_hash
+        if input_hash:
+            state["last_user_input_hash"] = input_hash
         state["updated_at"] = now_iso
 
         if should_notify:

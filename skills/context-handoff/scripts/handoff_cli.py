@@ -12,6 +12,7 @@ import re
 import subprocess
 import sys
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -286,19 +287,51 @@ def detect_workspace_info(
     }
 
 
+def _record_timestamp_ns(entry: Path, state: dict[str, Any]) -> tuple[int, int, str]:
+    try:
+        mtime_ns = entry.stat().st_mtime_ns
+    except OSError:
+        mtime_ns = 0
+
+    ts_ns: int | None = None
+    for key in ("updated_at", "created_at"):
+        raw_ts = state.get(key)
+        if isinstance(raw_ts, str) and raw_ts.strip():
+            try:
+                dt = parse_iso_utc(raw_ts)
+            except ValueError:
+                continue
+            delta = dt - datetime(1970, 1, 1, tzinfo=timezone.utc)
+            ts_ns = (
+                (delta.days * 86_400 + delta.seconds) * 1_000_000_000
+                + delta.microseconds * 1_000
+            )
+            break
+
+    if ts_ns is None:
+        ts_ns = mtime_ns
+    return (ts_ns, mtime_ns, entry.name)
+
+
 def _discover_chain_id(data_dir: Path, conversation_id: str | None) -> str | None:
     if not conversation_id:
         return None
     handoffs_dir = data_dir / "handoffs"
     if not handoffs_dir.is_dir():
         return None
-    for entry in sorted(handoffs_dir.glob("*.json"), reverse=True):
+
+    matches: list[tuple[tuple[int, int, str], str]] = []
+    for entry in handoffs_dir.glob("*.json"):
         state = read_json_safe(entry, default={})
         if state.get("destination_id") == conversation_id or state.get("source_id") == conversation_id:
             cid = state.get("chain_id")
             if isinstance(cid, str) and cid.strip():
-                return cid.strip()
-    return None
+                matches.append((_record_timestamp_ns(entry, state), cid.strip()))
+
+    if not matches:
+        return None
+    matches.sort(key=lambda item: item[0], reverse=True)
+    return matches[0][1]
 
 
 def _evaluate_assess(
@@ -1050,7 +1083,7 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
     perm_reasons = [r.strip() for r in args.known_incompatible_permission if r and r.strip()]
     auth_section = sections.get("Authorization and permissions", "")
     dest_perm_match = re.search(
-        r"(?mi)^\s*-\s*Destination permission check\s*:\s*(.+?)\s*$",
+        r"(?mi)^[^\S\r\n]*-[^\S\r\n]*Destination permission check[^\S\r\n]*:[^\S\r\n]*(\S.*?)[^\S\r\n]*\r?$",
         auth_section,
     )
     if dest_perm_match and _INCOMPATIBLE_PERM_RE.search(dest_perm_match.group(1)):
@@ -1297,23 +1330,24 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         lifecycle_state=vis["lifecycle_state"],
     )
 
-    _emit(
-        {
-            "command": "dispatch",
-            "handoff_id": handoff_id,
-            "chain_id": chain_id,
-            "source_id": source_id,
-            "destination_id": dest_id,
-            "title": title,
-            "link": f"[{title}](conversation://{dest_id})",
-            "visibility_verified": vis["visibility_verified"],
-            "visibility_blockers": vis["visibility_blockers"],
-            "lifecycle_state": vis["lifecycle_state"],
-            "provisional_mode": provisional_mode,
-            "goal_status": goal_status,
-            "visibility": vis,
-        }
-    )
+    payload: dict[str, Any] = {
+        "command": "dispatch",
+        "handoff_id": handoff_id,
+        "chain_id": chain_id,
+        "source_id": source_id,
+        "destination_id": dest_id,
+        "title": title,
+        "link": f"[{title}](conversation://{dest_id})",
+        "visibility_verified": vis["visibility_verified"],
+        "visibility_blockers": vis["visibility_blockers"],
+        "lifecycle_state": vis["lifecycle_state"],
+        "provisional_mode": provisional_mode,
+        "goal_status": goal_status,
+        "visibility": vis,
+    }
+    if not vis["visibility_verified"]:
+        payload["packet"] = packet_text
+    _emit(payload)
     return 0 if vis["visibility_verified"] else 1
 
 
@@ -2332,12 +2366,15 @@ def _cmd_usage(args: argparse.Namespace) -> int:
     }
     if args.output:
         out_path = Path(args.output).expanduser()
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(
-            json.dumps(result, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
-        readback = json.loads(out_path.read_text(encoding="utf-8"))
+        try:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(
+                json.dumps(result, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            readback = json.loads(out_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            return _error("usage", f"Failed to write or read back usage output {out_path}: {exc}")
         if readback != result:
             return _error("usage", f"UTF-8 output readback mismatch for {out_path}")
     _emit(result)

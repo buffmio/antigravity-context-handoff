@@ -811,6 +811,117 @@ class TestHandoffEvidence(unittest.TestCase):
             )
             self.assertNotEqual(res_dest_only.returncode, 0)
 
+    def test_snapshot_rejects_bool_negative_step_index_and_malformed_transcript_full(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bool_step = Path(tmp) / "bool_step.jsonl"
+            _write_jsonl(bool_step, [{"step_index": True, "type": "USER_INPUT"}])
+            with self.assertRaises(ValueError):
+                handoff_evidence.snapshot(bool_step, conversation_id="c-bool-step")
+
+            neg_step = Path(tmp) / "neg_step.jsonl"
+            _write_jsonl(neg_step, [{"step_index": -1, "type": "USER_INPUT"}])
+            with self.assertRaises(ValueError):
+                handoff_evidence.snapshot(neg_step, conversation_id="c-neg-step")
+
+            conv_dir = Path(tmp) / "brain" / "conv-malformed-full" / ".system_generated" / "logs"
+            transcript = conv_dir / "transcript.jsonl"
+            transcript_full = conv_dir / "transcript_full.jsonl"
+            _write_jsonl(
+                transcript,
+                [
+                    {
+                        "step_index": 0,
+                        "type": "PLANNER_RESPONSE",
+                        "input_tokens": 10,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 5,
+                        "tool_calls": [
+                            {
+                                "name": "run_command",
+                                "args": {"CommandLine": "python3 handoff_cli.py validate pkt.md"},
+                            }
+                        ],
+                    },
+                    {
+                        "step_index": 1,
+                        "type": "GENERIC",
+                        "content": "truncated...",
+                        "truncated_fields": ["content"],
+                    },
+                ],
+            )
+            _write_jsonl(transcript_full, ['{"step_index": 1, "content": "broken'])
+            with self.assertRaises(ValueError):
+                handoff_evidence.snapshot(transcript)
+
+            _write_jsonl(transcript_full, ["[1, 2, 3]"])
+            with self.assertRaises(ValueError):
+                handoff_evidence.snapshot(transcript)
+
+    def test_snapshot_explicit_null_timestamp_falls_back_to_created_at(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            transcript = Path(tmp) / "null_ts.jsonl"
+            _write_jsonl(
+                transcript,
+                [
+                    {
+                        "step_index": 0,
+                        "type": "PLANNER_RESPONSE",
+                        "timestamp": None,
+                        "created_at": "2026-10-15T09:59:59Z",
+                        "input_tokens": 100,
+                        "cache_read_tokens": 200,
+                        "output_tokens": 50,
+                    },
+                    {
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "timestamp": None,
+                        "created_at": "2026-10-15T10:00:05Z",
+                        "input_tokens": 400,
+                        "cache_read_tokens": 600,
+                        "output_tokens": 90,
+                    },
+                ],
+            )
+            snap = handoff_evidence.snapshot(
+                transcript,
+                conversation_id="conv-null-ts",
+                until="2026-10-15T10:00:00Z",
+            )
+            self.assertEqual(snap["planner_steps"], 1)
+            self.assertEqual(snap["usage"]["input_tokens"], 300)
+            self.assertEqual(snap["usage"]["output_tokens"], 50)
+            self.assertEqual(snap["usage"]["total_tokens"], 350)
+
+    def test_aggregate_usage_rejects_invalid_compactions_and_tool_calls(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t1 = Path(tmp) / "brain" / "conv-bad-cnt" / ".system_generated" / "logs" / "transcript.jsonl"
+            _write_jsonl(
+                t1,
+                [
+                    {
+                        "step_index": 0,
+                        "type": "PLANNER_RESPONSE",
+                        "input_tokens": 10,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 5,
+                    }
+                ],
+            )
+            real_snapshot = handoff_evidence.snapshot
+            for bad_field, bad_val in (("compactions", True), ("tool_calls", -1)):
+                def _bad_snap(path: str | Path, bf=bad_field, bv=bad_val, **kwargs: object) -> dict:
+                    res = real_snapshot(path, **kwargs)
+                    res[bf] = bv
+                    return res
+
+                with mock.patch("handoff_evidence.snapshot", side_effect=_bad_snap):
+                    payload, code = handoff_evidence.aggregate_usage([t1])
+                self.assertEqual(code, 1)
+                self.assertFalse(payload["valid"])
+                self.assertTrue(payload["errors"])
+
 
 if __name__ == "__main__":
     unittest.main()

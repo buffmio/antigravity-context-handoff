@@ -418,6 +418,75 @@ class TestHandoffCore(unittest.TestCase):
                 data_dir / "chains" / "chain-1.json",
             )
 
+    def test_validate_packet_rejects_empty_field_newline_bleed(self) -> None:
+        # Empty Reply language must not bleed into '- Locale or time zone: UTC'
+        empty_reply_lf = _make_valid_packet(reply_language="")
+        self.assertIn("- Reply language: \n- Locale or time zone: UTC", empty_reply_lf)
+        res_lf = handoff_core.validate_packet_text(empty_reply_lf)
+        self.assertFalse(res_lf["valid"])
+        self.assertTrue(
+            any("Reply language" in err for err in res_lf["errors"]),
+            f"Expected missing Reply language error in {res_lf['errors']}",
+        )
+
+        # Same check without trailing space and with CRLF line endings
+        empty_reply_crlf = _make_valid_packet().replace(
+            "- Reply language: English\n- Locale or time zone: UTC\n",
+            "- Reply language:\r\n- Locale or time zone: UTC\r\n",
+        )
+        res_crlf = handoff_core.validate_packet_text(empty_reply_crlf)
+        self.assertFalse(res_crlf["valid"])
+        self.assertTrue(
+            any("Reply language" in err for err in res_crlf["errors"]),
+            f"Expected missing Reply language error on CRLF in {res_crlf['errors']}",
+        )
+
+        # Empty Goal status must not bleed into '- Source archival authorization: ...'
+        empty_goal = _make_valid_packet().replace(
+            "- Goal status: active\n",
+            "- Goal status:\n",
+        )
+        res_goal = handoff_core.validate_packet_text(empty_goal)
+        self.assertFalse(res_goal["valid"])
+        self.assertIsNone(res_goal["goal_status"])
+        self.assertTrue(
+            any("Goal status" in err for err in res_goal["errors"]),
+            f"Expected missing Goal status error in {res_goal['errors']}",
+        )
+        self.assertFalse(
+            any("Invalid Goal status" in err for err in res_goal["errors"]),
+            f"Goal status regex bled across newline: {res_goal['errors']}",
+        )
+
+        # Empty Destination permission check in handoff_cli must not bleed into next line
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkt_path = root / "pkt.md"
+            pkt_text = _make_valid_packet().replace(
+                "- Runtime permissions: standard workspace permissions\n"
+                "- Destination permission check: match source workspace permissions",
+                "- Destination permission check:\n"
+                "- Runtime permissions: incompatible sandbox\n"
+                "- Destination permission check: match source workspace permissions",
+            )
+            pkt_path.write_text(pkt_text, encoding="utf-8")
+            code, out, _ = _run_cli(
+                [
+                    "dispatch",
+                    str(pkt_path),
+                    "--cwd",
+                    str(root),
+                    "--data-dir",
+                    str(root / "data"),
+                    "--app-data-dir",
+                    str(root / "app"),
+                ]
+            )
+            self.assertNotEqual(code, 0)
+            disp = json.loads(out)
+            # Fails at workspace preflight (projectless without --portable-projectless), NOT false permission bleed
+            self.assertEqual(disp["lifecycle_state"], "HANDOFF_NEEDS_COMPATIBLE_WORKSPACE")
+
 
 def _run_cli(
     argv: list[str],
@@ -1219,6 +1288,109 @@ class TestHandoffCli(unittest.TestCase):
                 ["status", "--handoff-id", "hoff-nonexistent", "--data-dir", str(root)]
             )
             self.assertNotEqual(c_st, 0)
+
+            # usage --output write failure returns structured JSON error and exit 1
+            bad_out_dir = root / "existing_dir"
+            bad_out_dir.mkdir()
+            c_u_err, o_u_err, e_u_err = _run_cli(["usage", str(t1), "--output", str(bad_out_dir)])
+            self.assertEqual(c_u_err, 1)
+            self.assertEqual(o_u_err, "")
+            err_obj = json.loads(e_u_err)
+            self.assertEqual(err_obj["command"], "usage")
+            self.assertIn("error", err_obj)
+
+    def test_discover_chain_id_sorts_by_timestamp_descending_with_mtime_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "plugin_data"
+            conv_id = "conv-chain-disc-1"
+
+            # Lexicographically larger UUID filename has OLDER timestamp; smaller filename has NEWER timestamp.
+            handoff_core.atomic_write_json(
+                handoff_core.handoff_state_path(data_dir, "hoff-zzzz-old"),
+                {
+                    "handoff_id": "hoff-zzzz-old",
+                    "chain_id": "chain-old",
+                    "source_id": conv_id,
+                    "created_at": "2026-12-01T08:00:00Z",
+                    "updated_at": "2026-12-01T09:00:00Z",
+                },
+            )
+            handoff_core.atomic_write_json(
+                handoff_core.handoff_state_path(data_dir, "hoff-aaaa-new"),
+                {
+                    "handoff_id": "hoff-aaaa-new",
+                    "chain_id": "chain-new",
+                    "destination_id": conv_id,
+                    "created_at": "2026-12-02T08:00:00Z",
+                    "updated_at": "2026-12-02T09:00:00Z",
+                },
+            )
+            self.assertEqual(
+                handoff_cli._discover_chain_id(data_dir, conv_id),
+                "chain-new",
+            )
+
+            # Verify assess --from-state uses chain-new (recent cooldown) rather than chain-old (expired).
+            old_ts = (datetime.now(timezone.utc) - timedelta(hours=5)).isoformat().replace("+00:00", "Z")
+            new_ts = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
+            handoff_core.atomic_write_json(
+                handoff_core.chain_state_path(data_dir, "chain-old"),
+                {"chain_id": "chain-old", "last_handoff_at": old_ts, "handoff_count": 1},
+            )
+            handoff_core.atomic_write_json(
+                handoff_core.chain_state_path(data_dir, "chain-new"),
+                {"chain_id": "chain-new", "last_handoff_at": new_ts, "handoff_count": 1},
+            )
+            c_a, o_a, e_a = _run_cli(
+                [
+                    "assess",
+                    "--from-state",
+                    "--conversation-id",
+                    conv_id,
+                    "--used-tokens",
+                    "96000",
+                    "--context-window",
+                    "100000",
+                    "--degradation-signals",
+                    "1",
+                    "--standing-authorization",
+                    "--data-dir",
+                    str(data_dir),
+                ]
+            )
+            self.assertEqual(c_a, 0, e_a)
+            assess_obj = json.loads(o_a)
+            self.assertEqual(assess_obj["chain_id"], "chain-new")
+            self.assertTrue(assess_obj["cooldown_active"])
+            self.assertEqual(assess_obj["decision"], "handoff-deferred")
+
+            # Fallback to file mtime_ns when updated_at and created_at are absent/invalid.
+            conv_mtime = "conv-chain-mtime"
+            p_old = handoff_core.handoff_state_path(data_dir, "hoff-zzzz-mtime-old")
+            p_new = handoff_core.handoff_state_path(data_dir, "hoff-aaaa-mtime-new")
+            handoff_core.atomic_write_json(
+                p_old,
+                {
+                    "handoff_id": "hoff-zzzz-mtime-old",
+                    "chain_id": "chain-mtime-old",
+                    "source_id": conv_mtime,
+                    "updated_at": "invalid-iso",
+                },
+            )
+            handoff_core.atomic_write_json(
+                p_new,
+                {
+                    "handoff_id": "hoff-aaaa-mtime-new",
+                    "chain_id": "chain-mtime-new",
+                    "source_id": conv_mtime,
+                },
+            )
+            os.utime(p_old, ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
+            os.utime(p_new, ns=(1_700_000_010_000_000_000, 1_700_000_010_000_000_000))
+            self.assertEqual(
+                handoff_cli._discover_chain_id(data_dir, conv_mtime),
+                "chain-mtime-new",
+            )
 
 
 if __name__ == "__main__":

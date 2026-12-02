@@ -279,16 +279,22 @@ def verify_destination_visibility(
     blockers: list[str] = []
 
     listed_found = False
-    listed_items = client.list_conversations(
-        project_id=expected_project_id,
-        include_archived=False,
-    )
-    for item in listed_items:
-        if item.get("id") == dest_id:
-            listed_found = True
-            break
-    if not listed_found:
-        blockers.append("destination_not_in_list: not found in ListConversations")
+    try:
+        listed_items = client.list_conversations(
+            project_id=expected_project_id,
+            include_archived=False,
+        )
+    except PermissionDeniedError:
+        raise
+    except ConversationServiceError as exc:
+        blockers.append(f"visibility_rpc_error: list_conversations_failed: {exc}")
+    else:
+        for item in listed_items:
+            if item.get("id") == dest_id:
+                listed_found = True
+                break
+        if not listed_found:
+            blockers.append("destination_not_in_list: not found in ListConversations")
 
     actual_title: Any = None
     pinned = False
@@ -414,7 +420,7 @@ def _iter_transcript_steps(transcript_path: Path) -> list[dict[str, Any]]:
     """Read valid JSON object steps from transcript_path, skipping incomplete trailing lines."""
     if not transcript_path.is_file():
         return []
-    raw_lines = transcript_path.read_text(encoding="utf-8").splitlines()
+    raw_lines = transcript_path.read_text(encoding="utf-8", errors="replace").split("\n")
     last_non_empty = -1
     for idx, line in enumerate(raw_lines):
         if line.strip():

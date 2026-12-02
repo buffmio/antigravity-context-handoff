@@ -4,8 +4,10 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 TARGET_DIR="${CONTEXT_HANDOFF_INSTALL_DIR:-${HOME}/.gemini/config/plugins/context-handoff}"
+TARGET_PARENT="$(dirname "${TARGET_DIR}")"
+mkdir -p "${TARGET_PARENT}"
 
-STAGING_DIR="$(mktemp -d)"
+STAGING_DIR="$(mktemp -d "${TARGET_PARENT}/.context-handoff-install.XXXXXX")"
 cleanup() {
   rm -rf "${STAGING_DIR}"
 }
@@ -27,7 +29,6 @@ chmod 755 "${STAGING_DIR}"
 chmod +x "${STAGING_DIR}/hooks/context_health.py"
 chmod +x "${STAGING_DIR}/skills/context-handoff/scripts/"*.py
 
-mkdir -p "$(dirname "${TARGET_DIR}")"
 if [ -L "${TARGET_DIR}" ]; then
   rm -f "${TARGET_DIR}"
 fi

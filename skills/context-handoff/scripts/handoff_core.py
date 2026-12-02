@@ -225,7 +225,9 @@ _VERIFIED_RE = re.compile(r"\bVERIFIED\b")
 _UNVERIFIED_RE = re.compile(r"\bUNVERIFIED\b")
 _HEADING_RE = re.compile(r"^##(?!#)\s+(.+?)\s*$")
 _FENCE_OPEN_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
-_GOAL_STATUS_RE = re.compile(r"(?mi)^\s*-\s*Goal status\s*:\s*(\S.*?)\s*$")
+_GOAL_STATUS_RE = re.compile(
+    r"(?mi)^[^\S\r\n]*-[^\S\r\n]*Goal status[^\S\r\n]*:[^\S\r\n]*(\S.*?)[^\S\r\n]*\r?$"
+)
 
 _THREAD_LOCKS: dict[Path, threading.Lock] = {}
 _THREAD_LOCKS_GUARD = threading.Lock()
@@ -537,7 +539,9 @@ def _check_required_fields(
     errors: list[str],
 ) -> None:
     for label in REQUIRED_SECTION_FIELDS.get(section_name, ()):
-        pattern = re.compile(rf"(?mi)^\s*-\s*{re.escape(label)}\s*:\s*\S.*$")
+        pattern = re.compile(
+            rf"(?mi)^[^\S\r\n]*-[^\S\r\n]*{re.escape(label)}[^\S\r\n]*:[^\S\r\n]*\S.*$"
+        )
         if not pattern.search(body):
             errors.append(
                 f"Section '{section_name}' missing required field '- {label}: <value>'"

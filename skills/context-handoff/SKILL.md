@@ -32,7 +32,7 @@ Never interrupt active file edits, tests, builds, or uploads. Finish or cleanly 
 ### 3. Prepare & Validate Packet
 Generate a hydrated skeleton and exclusive out-of-repo backup:
 ```bash
-python3 skills/context-handoff/scripts/handoff_cli.py prepare --source-id <id> --transcript <transcript.jsonl> --goal "<goal>" --goal-status <active|paused|complete|blocked|none|unknown> --reply-language "<lang>" --locale "<tz>"
+python3 skills/context-handoff/scripts/handoff_cli.py prepare --workspace-root <workspace-root> --source-id <id> --transcript <transcript.jsonl> --goal "<goal>" --goal-status <active|paused|complete|blocked|none|unknown> --reply-language "<lang>" --locale "<tz>"
 ```
 Fill all 15 sections without placeholders or secrets (max 12,000 chars), then validate:
 ```bash
@@ -42,8 +42,9 @@ python3 skills/context-handoff/scripts/handoff_cli.py validate <packet-path>
 ### 4. Preflight & Dispatch
 Run automated preflight, workspace/permission check, unpinned `Handoff: <goal>` creation, and visibility confirmation:
 ```bash
-python3 skills/context-handoff/scripts/handoff_cli.py dispatch <packet-path> --from-state --source-id <id> --project-id <project>
+python3 skills/context-handoff/scripts/handoff_cli.py dispatch <packet-path> --from-state --source-id <id> --project-id <project> --workspace-root <workspace-root> [--requested | --standing-authorization] [--archival-authorized]
 ```
+- Pass `--requested` or `--standing-authorization` when readiness requires authorization, and `--archival-authorized` only when source archival is approved.
 - `HANDOFF NEEDS COMPATIBLE WORKSPACE`: stop and give the user the full copyable packet.
 - `HANDOFF_NEEDS_COMPATIBLE_PERMISSIONS` / `HANDOFF_VISIBILITY_UNVERIFIED`: stop, do not archive source, and surface the exact recovery packet or error.
 - If ConversationService is unavailable, output the full validated packet verbatim for manual copy.

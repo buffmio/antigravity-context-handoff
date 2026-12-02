@@ -11,6 +11,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 SCRIPTS_DIR = (
     Path(__file__).resolve().parent.parent / "skills" / "context-handoff" / "scripts"
@@ -715,6 +716,181 @@ class TestConversationBridge(unittest.TestCase):
                     poll_interval=0.05,
                 )
 
+    def test_verify_visibility_handles_list_conversations_500_and_propagates_403(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp)
+            dest_id = "dest-list-err-1"
+            self.mock_server.conversations[dest_id] = {
+                "id": dest_id,
+                "metadata": {"projectId": "proj-1"},
+                "annotations": {"title": "Handoff: Clean", "pinned": False, "archived": False},
+                "state": {"runState": "RUN_STATE_RUNNING"},
+            }
+            transcript = conversation_bridge.destination_transcript_path(app_dir, dest_id)
+            _write_jsonl(transcript, [{"step_index": 0, "type": "USER_INPUT", "content": "hi"}])
+
+            with mock.patch.object(
+                self.client,
+                "list_conversations",
+                side_effect=conversation_bridge.ConversationServiceError(
+                    "ListConversations failed with HTTP 500: internal error"
+                ),
+            ):
+                res = conversation_bridge.verify_destination_visibility(
+                    self.client,
+                    destination_id=dest_id,
+                    expected_title="Handoff: Clean",
+                    expected_project_id="proj-1",
+                    app_data_dir=app_dir,
+                    wait_transcript_sec=0.2,
+                )
+            self.assertFalse(res["visibility_verified"])
+            self.assertEqual(res["lifecycle_state"], "HANDOFF_VISIBILITY_UNVERIFIED")
+            self.assertFalse(res["listed"])
+            self.assertTrue(res["transcript_exists"])
+            self.assertEqual(res["title"], "Handoff: Clean")
+            self.assertTrue(
+                any(
+                    "visibility_rpc_error: list_conversations_failed:" in b
+                    for b in res["visibility_blockers"]
+                ),
+                res["visibility_blockers"],
+            )
+
+            self.mock_server.force_403_methods.add("ListConversations")
+            with self.assertRaises(conversation_bridge.PermissionDeniedError):
+                conversation_bridge.verify_destination_visibility(
+                    self.client,
+                    destination_id=dest_id,
+                    expected_title="Handoff: Clean",
+                    expected_project_id="proj-1",
+                    app_data_dir=app_dir,
+                    wait_transcript_sec=0.1,
+                )
+
+    def test_await_handshake_clamps_timeout_to_max_wait_seconds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "plugin_data"
+            app_dir = root / "app_data"
+            fake_now = [1000.0]
+
+            def _fake_monotonic() -> float:
+                return fake_now[0]
+
+            def _fake_sleep(seconds: float) -> None:
+                fake_now[0] += max(0.0, seconds)
+
+            with (
+                mock.patch.object(conversation_bridge.time, "monotonic", side_effect=_fake_monotonic),
+                mock.patch.object(conversation_bridge.time, "sleep", side_effect=_fake_sleep),
+            ):
+                res_await = conversation_bridge.await_handshake(
+                    None,
+                    handoff_id="h-clamp-1",
+                    destination_id="dest-clamp-1",
+                    data_dir=data_dir,
+                    app_data_dir=app_dir,
+                    timeout_sec=300.0,
+                    poll_interval=10.0,
+                )
+            self.assertEqual(res_await["status"], "timeout")
+            self.assertEqual(res_await["elapsed_sec"], conversation_bridge.MAX_WAIT_SECONDS)
+            self.assertAlmostEqual(fake_now[0] - 1000.0, conversation_bridge.MAX_WAIT_SECONDS, places=6)
+
+            fake_now[0] = 2000.0
+            with (
+                mock.patch.object(conversation_bridge.time, "monotonic", side_effect=_fake_monotonic),
+                mock.patch.object(conversation_bridge.time, "sleep", side_effect=_fake_sleep),
+            ):
+                res_arch = conversation_bridge.wait_for_source_archive(
+                    self.client,
+                    handoff_id="h-clamp-2",
+                    source_id="src-clamp-2",
+                    data_dir=data_dir,
+                    timeout_sec=300.0,
+                    poll_interval=10.0,
+                )
+            self.assertFalse(res_arch["proceed"])
+            self.assertEqual(res_arch["elapsed_sec"], conversation_bridge.MAX_WAIT_SECONDS)
+            self.assertAlmostEqual(fake_now[0] - 2000.0, conversation_bridge.MAX_WAIT_SECONDS, places=6)
+
+    def test_await_handshake_wakes_from_transcript_only_with_u2028_and_partial_utf8(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "plugin_data"
+            app_dir = root / "app_data"
+            handoff_id = "h-tx-only-1"
+            dest_id = "dest-tx-only-1"
+
+            state_path = handoff_core.handoff_state_path(data_dir, handoff_id)
+            handoff_core.locked_update_json(
+                state_path,
+                lambda _: {
+                    "handoff_id": handoff_id,
+                    "source_id": "src-tx-1",
+                    "destination_id": dest_id,
+                    "lifecycle_state": "VISIBILITY_VERIFIED",
+                },
+            )
+            transcript = conversation_bridge.destination_transcript_path(app_dir, dest_id)
+            transcript.parent.mkdir(parents=True, exist_ok=True)
+            transcript.write_bytes(
+                (
+                    json.dumps(
+                        {
+                            "step_index": 0,
+                            "type": "USER_INPUT",
+                            "content": "Prompt line\u2028with line sep\u2029and instruction.",
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                ).encode("utf-8")
+            )
+
+            def _write_transcript_marker() -> None:
+                time.sleep(0.08)
+                valid_line = (
+                    json.dumps(
+                        {
+                            "step_index": 1,
+                            "type": "PLANNER_RESPONSE",
+                            "content": "Line1\u2028Line2\u2029\nHANDOFF VERIFIED\nDone.",
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                ).encode("utf-8")
+                # Append incomplete trailing line ending in partial multi-byte UTF-8 sequence
+                partial_utf8_line = b'{"step_index": 2, "type": "PLANNER_RESPONSE", "content": "\xe4\xb8'
+                with open(transcript, "ab") as handle:
+                    handle.write(valid_line + partial_utf8_line)
+
+            writer = threading.Thread(target=_write_transcript_marker, daemon=True)
+            writer.start()
+            t0 = time.monotonic()
+            res = conversation_bridge.await_handshake(
+                None,
+                handoff_id=handoff_id,
+                destination_id=dest_id,
+                data_dir=data_dir,
+                app_data_dir=app_dir,
+                timeout_sec=5.0,
+                poll_interval=0.05,
+            )
+            elapsed = time.monotonic() - t0
+            writer.join(timeout=2.0)
+
+            self.assertLess(elapsed, 1.5)
+            self.assertEqual(res["status"], "verified")
+            self.assertTrue(res["verified"])
+            self.assertEqual(res["source"], "planner_response")
+            self.assertEqual(res["lifecycle_state"], "HANDSHAKE_VERIFIED")
+            persisted = handoff_core.read_json_safe(state_path)
+            self.assertEqual(persisted["lifecycle_state"], "HANDSHAKE_VERIFIED")
+            self.assertTrue(persisted["destination_verified"])
+
 
 def _run_cli(
     argv: list[str],
@@ -1240,6 +1416,8 @@ class TestHandoffTransactionE2E(unittest.TestCase):
                 str(repo),
                 "--workspace-root",
                 str(repo),
+                "--wait-transcript-sec",
+                "2.0",
             ],
             env_overrides=self.env,
         )
@@ -1526,6 +1704,8 @@ class TestHandoffTransactionE2E(unittest.TestCase):
                 str(repo),
                 "--workspace-root",
                 str(repo),
+                "--wait-transcript-sec",
+                "2.0",
             ],
             env_overrides=self.env,
         )
@@ -1694,6 +1874,8 @@ class TestHandoffTransactionE2E(unittest.TestCase):
         self._register_source(source_id, project_id="proj-500")
         self._start_transcript_materializer(known_source_ids={source_id})
 
+        outer = self
+
         class _FlakyListHandler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
 
@@ -1712,6 +1894,8 @@ class TestHandoffTransactionE2E(unittest.TestCase):
                         "annotations": {"title": body.get("title", ""), "archived": False, "pinned": False},
                         "state": {"runState": "RUN_STATE_RUNNING"},
                     }
+                    with outer.mock_server.lock:
+                        outer.mock_server.conversations["dest-500-created"] = conv
                     payload = json.dumps({"conversation": conv}).encode("utf-8")
                     status = 200
                 elif method == "ListConversations":
@@ -1769,6 +1953,8 @@ class TestHandoffTransactionE2E(unittest.TestCase):
                 str(repo),
                 "--workspace-root",
                 str(repo),
+                "--wait-transcript-sec",
+                "2.0",
             ],
             env_overrides=flaky_env,
         )
@@ -1783,12 +1969,72 @@ class TestHandoffTransactionE2E(unittest.TestCase):
         self.assertTrue(
             any("visibility_rpc_error" in b for b in disp_obj["visibility_blockers"])
         )
+        self.assertTrue(
+            any("list_conversations_failed" in b for b in disp_obj["visibility_blockers"])
+        )
+        self.assertIn("visibility", disp_obj)
+        self.assertTrue(disp_obj["visibility"]["transcript_exists"])
 
         persisted = handoff_core.read_json_safe(
             handoff_core.handoff_state_path(self.data_dir, "hoff-500-1")
         )
         self.assertEqual(persisted["lifecycle_state"], "HANDOFF_VISIBILITY_UNVERIFIED")
         self.assertFalse(persisted["visibility_verified"])
+
+    def test_dispatch_includes_recovery_packet_when_visibility_unverified_without_rpc_exception(
+        self,
+    ) -> None:
+        repo = self.root / "repo_vis_missing_list"
+        _init_git_repo(repo)
+        source_id = "src-vis-rec-1"
+        self._register_source(source_id, project_id="proj-vis-rec")
+        self._start_transcript_materializer(known_source_ids={source_id})
+
+        # Force ListConversations HTTP 200 to omit the newly created conversation.
+        self.mock_server.list_pages = [[]]
+
+        c_prep, o_prep, _ = _run_cli(
+            [
+                "prepare",
+                "--cwd",
+                str(repo),
+                "--workspace-root",
+                str(repo),
+                "--handoff-id",
+                "hoff-vis-rec-1",
+                "--source-id",
+                source_id,
+                "--project-id",
+                "proj-vis-rec",
+            ],
+            env_overrides=self.env,
+        )
+        self.assertEqual(c_prep, 0)
+        pkt = Path(json.loads(o_prep)["backup_packet_path"])
+        filled = _fill_prepared_packet(pkt, goal_status="none")
+
+        c_disp, o_disp, err_disp = _run_cli(
+            [
+                "dispatch",
+                str(pkt),
+                "--handoff-id",
+                "hoff-vis-rec-1",
+                "--cwd",
+                str(repo),
+                "--workspace-root",
+                str(repo),
+                "--wait-transcript-sec",
+                "1.0",
+            ],
+            env_overrides=self.env,
+        )
+        self.assertEqual(c_disp, 1)
+        self.assertEqual(err_disp, "")
+        disp_obj = json.loads(o_disp)
+        self.assertFalse(disp_obj["visibility_verified"])
+        self.assertEqual(disp_obj["lifecycle_state"], "HANDOFF_VISIBILITY_UNVERIFIED")
+        self.assertEqual(disp_obj["packet"], filled)
+        self.assertIn("destination_not_in_list: not found in ListConversations", disp_obj["visibility_blockers"])
 
 
 if __name__ == "__main__":

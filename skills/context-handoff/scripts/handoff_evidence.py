@@ -375,7 +375,11 @@ def snapshot(
                     )
                 tail_last_step_index = idx
 
-            ts_raw = step.get("timestamp") if "timestamp" in step else step.get("created_at")
+            ts_raw = (
+                step.get("timestamp")
+                if step.get("timestamp") is not None
+                else step.get("created_at")
+            )
             if ts_raw is not None:
                 if not isinstance(ts_raw, str):
                     raise ValueError(f"Invalid timestamp at line {lineno}: {ts_raw!r}")
@@ -564,6 +568,12 @@ def aggregate_usage(paths: list[str | Path]) -> tuple[dict[str, Any], int]:
             seen_conv_ids.add(conv_id)
 
             usage = _validate_usage_dict(snap.get("usage"))
+            compactions = _validate_non_negative_int(
+                snap.get("compactions", 0), "compactions"
+            )
+            tool_calls = _validate_non_negative_int(
+                snap.get("tool_calls", 0), "tool_calls"
+            )
             sessions.append(
                 {
                     "conversation_id": conv_id,
@@ -572,8 +582,8 @@ def aggregate_usage(paths: list[str | Path]) -> tuple[dict[str, Any], int]:
                     "usage": usage,
                     "latest_context_tokens": snap.get("latest_context_tokens"),
                     "peak_context_tokens": snap.get("peak_context_tokens"),
-                    "compactions": snap.get("compactions", 0),
-                    "tool_calls": snap.get("tool_calls", 0),
+                    "compactions": compactions,
+                    "tool_calls": tool_calls,
                     "model": snap.get("model"),
                 }
             )
@@ -607,8 +617,8 @@ def aggregate_usage(paths: list[str | Path]) -> tuple[dict[str, Any], int]:
         "accounting_basis": expected_basis,
         "session_count": len(sessions),
         "usage": validated_totals,
-        "compactions": sum(int(s["compactions"]) for s in sessions),
-        "tool_calls": sum(int(s["tool_calls"]) for s in sessions),
+        "compactions": sum(s["compactions"] for s in sessions),
+        "tool_calls": sum(s["tool_calls"] for s in sessions),
         "sessions": sessions,
         "errors": [],
         "generated_at": utc_now_iso(),

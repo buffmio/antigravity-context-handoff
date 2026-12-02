@@ -773,6 +773,188 @@ class TestContextHealthHook(unittest.TestCase):
             self.assertEqual(state["last_step_index"], 1)
             self.assertEqual(state["last_context_tokens"], 5_000)
 
+    def test_8_turn_throttle_counts_repeated_identical_prompts_and_preserves_hash_on_omitted_input(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin_data = Path(tmp) / "plugin_data"
+            conv_id = "conv-repeat-omit-001"
+            transcript = Path(tmp) / "transcript.jsonl"
+            env = {
+                "PLUGIN_DATA": str(plugin_data),
+                "AGY_HANDOFF_CONTEXT_WINDOW": "100000",
+            }
+            _append_jsonl(
+                transcript,
+                [
+                    {
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "model": "custom-model",
+                        "input_tokens": 86_000,
+                        "cache_read_tokens": 0,
+                    }
+                ],
+            )
+
+            # Turn 0 triggers L1
+            rc, out0, _, err = _run_hook(
+                {
+                    "hookEventName": "PreInvocation",
+                    "conversationId": conv_id,
+                    "transcriptPath": str(transcript),
+                    "modelName": "custom-model",
+                    "invocationNum": 1,
+                    "lastUserInput": "continue",
+                },
+                env_overrides=env,
+            )
+            self.assertEqual((rc, err), (0, ""))
+            self.assertIn("injectSteps", out0)
+
+            # Multi-tool follow-ups in the same turn that omit lastUserInput and then repeat it
+            # must NOT wipe last_user_input_hash or trigger a false turn increment.
+            for inv, include_input in [(2, False), (3, True), (4, False), (5, True)]:
+                payload = {
+                    "hookEventName": "PreInvocation",
+                    "conversationId": conv_id,
+                    "transcriptPath": str(transcript),
+                    "modelName": "custom-model",
+                    "invocationNum": inv,
+                }
+                if include_input:
+                    payload["lastUserInput"] = "continue"
+                rc_step, out_step, _, err_step = _run_hook(payload, env_overrides=env)
+                self.assertEqual((rc_step, err_step, out_step), (0, "", {}))
+
+            state_mid = json.loads(
+                handoff_core.session_state_path(plugin_data, conv_id).read_text(encoding="utf-8")
+            )
+            self.assertEqual(state_mid["turns_since_notice"], 0)
+            self.assertEqual(
+                state_mid["last_user_input_hash"],
+                handoff_core.sha256_text("continue"),
+            )
+
+            # Repeated identical "continue" prompts with invocationNum == 1 must still count turns
+            # and fire the 8-turn throttle on turn 8.
+            for turn_idx in range(1, 9):
+                rc_t, out_t, _, err_t = _run_hook(
+                    {
+                        "hookEventName": "PreInvocation",
+                        "conversationId": conv_id,
+                        "transcriptPath": str(transcript),
+                        "modelName": "custom-model",
+                        "invocationNum": 1,
+                        "lastUserInput": "continue",
+                    },
+                    env_overrides=env,
+                )
+                self.assertEqual((rc_t, err_t), (0, ""))
+                if turn_idx == 8:
+                    self.assertIn("injectSteps", out_t)
+                else:
+                    self.assertEqual(out_t, {})
+
+    def test_partial_truncation_reset_and_unicode_line_separators(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin_data = Path(tmp) / "plugin_data"
+            transcript = Path(tmp) / "transcript.jsonl"
+            conv_id = "conv-partial-trunc-001"
+            env = {
+                "PLUGIN_DATA": str(plugin_data),
+                "AGY_HANDOFF_CONTEXT_WINDOW": "100000",
+            }
+            state_path = handoff_core.session_state_path(plugin_data, conv_id)
+
+            # Include unescaped U+2028/U+2029 inside JSON string to verify split("\n") keeps record intact.
+            line1 = (
+                '{"step_index": 1, "type": "PLANNER_RESPONSE", "model": "custom-model", '
+                '"content": "line\\nsep\u2028and\u2029end", "input_tokens": 10000, "cache_read_tokens": 0}\n'
+            )
+            line2 = (
+                '{"step_index": 2, "type": "PLANNER_RESPONSE", "model": "custom-model", '
+                '"input_tokens": 20000, "cache_read_tokens": 0}\n'
+            )
+            transcript.write_text(line1 + line2, encoding="utf-8")
+
+            rc, out, _, err = _run_hook(
+                {
+                    "hookEventName": "PreInvocation",
+                    "conversationId": conv_id,
+                    "transcriptPath": str(transcript),
+                    "invocationNum": 1,
+                    "lastUserInput": "init",
+                },
+                env_overrides=env,
+            )
+            self.assertEqual((rc, err, out), (0, "", {}))
+            s1 = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(s1["byte_offset"], transcript.stat().st_size)
+            self.assertEqual(s1["last_step_index"], 2)
+            self.assertEqual(s1["last_context_tokens"], 20_000)
+
+            # 1) Truncate to 0 bytes -> byte_offset must immediately reset to 0.
+            transcript.write_text("", encoding="utf-8")
+            rc0, out0, _, err0 = _run_hook(
+                {
+                    "hookEventName": "PreInvocation",
+                    "conversationId": conv_id,
+                    "transcriptPath": str(transcript),
+                    "invocationNum": 2,
+                },
+                env_overrides=env,
+            )
+            self.assertEqual((rc0, err0, out0), (0, "", {}))
+            s0 = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(s0["byte_offset"], 0)
+            self.assertIsNone(s0["last_step_index"])
+
+            # 2) Write a larger file again, then truncate to a smaller incomplete trailing line (no \n).
+            transcript.write_text(line1 + line2, encoding="utf-8")
+            _run_hook(
+                {
+                    "hookEventName": "PreInvocation",
+                    "conversationId": conv_id,
+                    "transcriptPath": str(transcript),
+                    "invocationNum": 1,
+                    "lastUserInput": "refill",
+                },
+                env_overrides=env,
+            )
+            transcript.write_text('{"step_index": 1, "type": "PLANNER_RESPONSE"', encoding="utf-8")
+            rc_p, out_p, _, err_p = _run_hook(
+                {
+                    "hookEventName": "PreInvocation",
+                    "conversationId": conv_id,
+                    "transcriptPath": str(transcript),
+                    "invocationNum": 2,
+                },
+                env_overrides=env,
+            )
+            self.assertEqual((rc_p, err_p, out_p), (0, "", {}))
+            sp = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(sp["byte_offset"], 0)
+            self.assertIsNone(sp["last_step_index"])
+
+            # Complete the truncated line and verify it is read from byte 0.
+            with open(transcript, "a", encoding="utf-8") as handle:
+                handle.write(', "model": "custom-model", "input_tokens": 7000, "cache_read_tokens": 0}\n')
+            rc_c, out_c, _, err_c = _run_hook(
+                {
+                    "hookEventName": "PreInvocation",
+                    "conversationId": conv_id,
+                    "transcriptPath": str(transcript),
+                    "invocationNum": 3,
+                },
+                env_overrides=env,
+            )
+            self.assertEqual((rc_c, err_c, out_c), (0, "", {}))
+            sc = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(sc["byte_offset"], transcript.stat().st_size)
+            self.assertEqual(sc["last_step_index"], 1)
+            self.assertEqual(sc["last_context_tokens"], 7_000)
+
 
 if __name__ == "__main__":
     unittest.main()
