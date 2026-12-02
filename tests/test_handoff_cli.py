@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -15,6 +19,7 @@ SCRIPTS_DIR = (
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import handoff_cli  # noqa: E402
 import handoff_core  # noqa: E402
 
 
@@ -412,6 +417,808 @@ class TestHandoffCore(unittest.TestCase):
                 handoff_core.chain_state_path(data_dir, "chain-1"),
                 data_dir / "chains" / "chain-1.json",
             )
+
+
+def _run_cli(
+    argv: list[str],
+    *,
+    env_overrides: dict[str, str | None] | None = None,
+) -> tuple[int, str, str]:
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    patched_env = env_overrides or {}
+    with mock.patch.dict(os.environ, {}, clear=False):
+        for key, value in patched_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+            code = handoff_cli.main(argv)
+    return code, stdout_buf.getvalue(), stderr_buf.getvalue()
+
+
+def _init_git_repo(repo_dir: Path) -> str:
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    for cmd in (
+        ["git", "init", "-b", "main"],
+        ["git", "config", "user.email", "test@example.com"],
+        ["git", "config", "user.name", "Test User"],
+    ):
+        subprocess.run(cmd, cwd=str(repo_dir), check=True, capture_output=True, text=True)
+    (repo_dir / "README.md").write_text("initial\n", encoding="utf-8")
+    (repo_dir / "sub").mkdir(exist_ok=True)
+    (repo_dir / "sub" / "module.py").write_text("VALUE = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=str(repo_dir), check=True, capture_output=True, text=True)
+    subprocess.run(
+        ["git", "commit", "-m", "initial commit"],
+        cwd=str(repo_dir),
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    head = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=str(repo_dir),
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    return head
+
+
+class TestHandoffCli(unittest.TestCase):
+    def test_assess_thresholds_cooldown_unsafe_and_from_state(self) -> None:
+        def _assess(argv: list[str], env: dict[str, str | None] | None = None) -> dict:
+            code, out, err = _run_cli(["assess", *argv], env_overrides=env)
+            self.assertEqual(code, 0, f"stderr={err} stdout={out}")
+            return json.loads(out)
+
+        # Ratio boundaries
+        self.assertEqual(
+            _assess(["--used-tokens", "84000", "--context-window", "100000"])["decision"],
+            "continue",
+        )
+        self.assertEqual(
+            _assess(["--used-tokens", "85000", "--context-window", "100000"])["decision"],
+            "checkpoint",
+        )
+        self.assertEqual(
+            _assess(["--used-tokens", "95000", "--context-window", "100000"])["decision"],
+            "checkpoint",
+        )
+        self.assertEqual(
+            _assess(
+                [
+                    "--used-tokens",
+                    "95000",
+                    "--context-window",
+                    "100000",
+                    "--degradation-signals",
+                    "1",
+                ]
+            )["decision"],
+            "handoff-needs-authorization",
+        )
+        self.assertEqual(
+            _assess(
+                [
+                    "--used-tokens",
+                    "95000",
+                    "--context-window",
+                    "100000",
+                    "--degradation-signals",
+                    "1",
+                    "--standing-authorization",
+                ]
+            )["decision"],
+            "handoff-ready",
+        )
+
+        # Compaction thresholds
+        self.assertEqual(
+            _assess(["--compactions", "1"])["decision"],
+            "checkpoint",
+        )
+        self.assertEqual(
+            _assess(
+                [
+                    "--compactions",
+                    "3",
+                    "--degradation-signals",
+                    "1",
+                    "--standing-authorization",
+                ]
+            )["decision"],
+            "handoff-ready",
+        )
+
+        # 60m cooldown & prior-handoff-unknown deferral
+        deferred_cd = _assess(
+            [
+                "--used-tokens",
+                "96000",
+                "--context-window",
+                "100000",
+                "--degradation-signals",
+                "1",
+                "--minutes-since-handoff",
+                "59.9",
+                "--standing-authorization",
+            ]
+        )
+        self.assertTrue(deferred_cd["cooldown_active"])
+        self.assertEqual(deferred_cd["decision"], "handoff-deferred")
+
+        deferred_unk = _assess(
+            [
+                "--compactions",
+                "3",
+                "--degradation-signals",
+                "1",
+                "--prior-handoff-unknown",
+                "--standing-authorization",
+            ]
+        )
+        self.assertTrue(deferred_unk["cooldown_active"])
+        self.assertEqual(deferred_unk["decision"], "handoff-deferred")
+
+        # 2 degradation signals bypass cooldown
+        bypass_2deg = _assess(
+            [
+                "--degradation-signals",
+                "2",
+                "--minutes-since-handoff",
+                "5",
+                "--prior-handoff-unknown",
+                "--standing-authorization",
+            ]
+        )
+        self.assertFalse(bypass_2deg["cooldown_active"])
+        self.assertEqual(bypass_2deg["decision"], "handoff-ready")
+
+        # --unsafe overrides --requested and 2 degradation signals
+        unsafe_override = _assess(
+            [
+                "--requested",
+                "--degradation-signals",
+                "2",
+                "--unsafe",
+                "active unit test run",
+            ]
+        )
+        self.assertEqual(unsafe_override["decision"], "handoff-deferred")
+        self.assertEqual(unsafe_override["unsafe_reasons"], ["active unit test run"])
+
+        # --from-state reads Hook session JSON and chain cooldown JSON, with CLI override
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "plugin_data"
+            conv_id = "conv-assess-state-1"
+            chain_id = "chain-assess-1"
+            handoff_core.atomic_write_json(
+                handoff_core.session_state_path(data_dir, conv_id),
+                {
+                    "schema_version": 1,
+                    "last_context_tokens": 96_000,
+                    "context_window": 100_000,
+                    "compactions": 1,
+                    "model": "gemini-4-hydrogen",
+                },
+            )
+            recent_iso = (
+                (datetime.now(timezone.utc) - timedelta(minutes=12))
+                .isoformat()
+                .replace("+00:00", "Z")
+            )
+            handoff_core.atomic_write_json(
+                handoff_core.chain_state_path(data_dir, chain_id),
+                {
+                    "chain_id": chain_id,
+                    "last_handoff_at": recent_iso,
+                    "handoff_count": 1,
+                },
+            )
+
+            from_state_res = _assess(
+                [
+                    "--from-state",
+                    "--conversation-id",
+                    conv_id,
+                    "--chain-id",
+                    chain_id,
+                    "--degradation-signals",
+                    "1",
+                    "--standing-authorization",
+                    "--data-dir",
+                    str(data_dir),
+                ]
+            )
+            self.assertTrue(from_state_res["cooldown_active"])
+            self.assertEqual(from_state_res["decision"], "handoff-deferred")
+            self.assertAlmostEqual(from_state_res["context_ratio"], 0.96, places=4)
+
+            # Explicit CLI flag overrides chain cooldown
+            override_res = _assess(
+                [
+                    "--from-state",
+                    "--conversation-id",
+                    conv_id,
+                    "--chain-id",
+                    chain_id,
+                    "--degradation-signals",
+                    "1",
+                    "--minutes-since-handoff",
+                    "61",
+                    "--standing-authorization",
+                    "--data-dir",
+                    str(data_dir),
+                ]
+            )
+            self.assertFalse(override_res["cooldown_active"])
+            self.assertEqual(override_res["decision"], "handoff-ready")
+
+    def test_prepare_auto_hydrates_git_checkout_linked_worktree_and_projectless(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "real_repo"
+            head = _init_git_repo(repo)
+            # Dirty modification for deterministic diff hash
+            (repo / "README.md").write_text("modified content\n", encoding="utf-8")
+
+            # Symlink to main checkout (Review Focus #5)
+            symlink_repo = root / "link_repo"
+            symlink_repo.symlink_to(repo)
+
+            # Linked worktree
+            wt = root / "linked_wt"
+            subprocess.run(
+                ["git", "worktree", "add", str(wt), "-b", "wt-feat"],
+                cwd=str(repo),
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+
+            # Projectless directory
+            nongit = root / "projectless_dir"
+            nongit.mkdir()
+
+            data_dir = root / "plugin_data"
+            app_dir = root / "app_data"
+            conv_id = "conv-prep-1"
+            transcript = (
+                app_dir / "brain" / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+            )
+            transcript.parent.mkdir(parents=True, exist_ok=True)
+            transcript.write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "step_index": 0,
+                                "type": "PLANNER_RESPONSE",
+                                "model": "gemini-4-hydrogen",
+                                "input_tokens": 1200,
+                                "cache_read_tokens": 800,
+                                "output_tokens": 150,
+                            }
+                        )
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            # 1) Saved checkout via symlink
+            code, out, err = _run_cli(
+                [
+                    "prepare",
+                    "--cwd",
+                    str(symlink_repo),
+                    "--workspace-root",
+                    str(symlink_repo),
+                    "--handoff-id",
+                    "hoff-prep-git",
+                    "--chain-id",
+                    "chain-prep-1",
+                    "--source-id",
+                    conv_id,
+                    "--project-id",
+                    "proj-prep-1",
+                    "--goal",
+                    "完成上下文交接状态机测试",
+                    "--goal-status",
+                    "active",
+                    "--data-dir",
+                    str(data_dir),
+                    "--app-data-dir",
+                    str(app_dir),
+                ]
+            )
+            self.assertEqual(code, 0, f"stderr={err} stdout={out}")
+            prep_git = json.loads(out)
+            self.assertEqual(prep_git["command"], "prepare")
+            self.assertEqual(prep_git["lifecycle_state"], "PREPARED")
+            self.assertEqual(prep_git["workspace"]["workspace_kind"], "saved checkout")
+            self.assertTrue(prep_git["workspace"]["compatible"])
+            self.assertEqual(prep_git["workspace"]["cwd"], str(repo.resolve()))
+            self.assertEqual(prep_git["workspace"]["branch"], "main")
+            self.assertEqual(prep_git["workspace"]["head"], head)
+            self.assertTrue(prep_git["workspace"]["dirty"])
+            self.assertEqual(len(prep_git["workspace"]["diff_sha256"]), 64)
+
+            backup_path = Path(prep_git["backup_packet_path"])
+            self.assertTrue(backup_path.is_file())
+            self.assertEqual(backup_path.parent.resolve(), (data_dir / "backups").resolve())
+            self.assertFalse(backup_path.resolve().is_relative_to(repo.resolve()))
+            backup_text = backup_path.read_text(encoding="utf-8")
+            self.assertIn("完成上下文交接状态机测试", backup_text)
+            self.assertIn(str(repo.resolve()), backup_text)
+            self.assertIn("saved checkout", backup_text)
+
+            tx_state = handoff_core.read_json_safe(
+                handoff_core.handoff_state_path(data_dir, "hoff-prep-git")
+            )
+            self.assertEqual(tx_state["lifecycle_state"], "PREPARED")
+            self.assertEqual(tx_state["source_id"], conv_id)
+
+            # Exclusive backup write refuses second prepare with identical handoff_id
+            dup_code, _, _ = _run_cli(
+                [
+                    "prepare",
+                    "--cwd",
+                    str(repo),
+                    "--handoff-id",
+                    "hoff-prep-git",
+                    "--data-dir",
+                    str(data_dir),
+                ]
+            )
+            self.assertNotEqual(dup_code, 0)
+
+            # 2) Linked worktree
+            code_wt, out_wt, err_wt = _run_cli(
+                [
+                    "prepare",
+                    "--cwd",
+                    str(wt),
+                    "--workspace-root",
+                    str(repo),
+                    "--handoff-id",
+                    "hoff-prep-wt",
+                    "--data-dir",
+                    str(data_dir),
+                ]
+            )
+            self.assertEqual(code_wt, 0, f"stderr={err_wt} stdout={out_wt}")
+            prep_wt = json.loads(out_wt)
+            self.assertEqual(prep_wt["workspace"]["workspace_kind"], "linked worktree")
+            self.assertFalse(prep_wt["workspace"]["compatible"])
+            self.assertEqual(prep_wt["workspace"]["branch"], "wt-feat")
+
+            # 3) Projectless directory
+            code_ng, out_ng, err_ng = _run_cli(
+                [
+                    "prepare",
+                    "--cwd",
+                    str(nongit),
+                    "--handoff-id",
+                    "hoff-prep-ng",
+                    "--data-dir",
+                    str(data_dir),
+                ]
+            )
+            self.assertEqual(code_ng, 0, f"stderr={err_ng} stdout={out_ng}")
+            prep_ng = json.loads(out_ng)
+            self.assertEqual(prep_ng["workspace"]["workspace_kind"], "projectless directory")
+            self.assertFalse(prep_ng["workspace"]["compatible"])
+
+    def test_template_stdout_and_exclusive_file_write(self) -> None:
+        code, out, err = _run_cli(["template"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, handoff_core.TEMPLATE)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "skeleton.md"
+            code1, out1, err1 = _run_cli(["template", "--output", str(target)])
+            self.assertEqual(code1, 0, err1)
+            res1 = json.loads(out1)
+            self.assertEqual(res1["command"], "template")
+            self.assertEqual(Path(res1["created"]), target.resolve())
+            self.assertEqual(target.read_text(encoding="utf-8"), handoff_core.TEMPLATE)
+
+            code2, _, err2 = _run_cli(["template", "--output", str(target)])
+            self.assertNotEqual(code2, 0)
+            self.assertTrue(err2.strip())
+
+    def test_verify_destination_matches_main_subdir_portable_and_detects_regression(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            _init_git_repo(repo)
+            other_repo = root / "other_repo"
+            _init_git_repo(other_repo)
+            data_dir = root / "plugin_data"
+
+            code_prep, _, err_prep = _run_cli(
+                [
+                    "prepare",
+                    "--cwd",
+                    str(repo),
+                    "--workspace-root",
+                    str(repo),
+                    "--handoff-id",
+                    "hoff-ver-1",
+                    "--data-dir",
+                    str(data_dir),
+                ]
+            )
+            self.assertEqual(code_prep, 0, err_prep)
+
+            # 1) Exact checkout passes without emitting DESTINATION_VERIFIED
+            c_ok, o_ok, e_ok = _run_cli(
+                [
+                    "verify-destination",
+                    "--handoff-id",
+                    "hoff-ver-1",
+                    "--cwd",
+                    str(repo),
+                    "--workspace-root",
+                    str(repo),
+                    "--data-dir",
+                    str(data_dir),
+                ]
+            )
+            self.assertEqual(c_ok, 0, e_ok)
+            res_ok = json.loads(o_ok)
+            self.assertEqual(res_ok["command"], "verify-destination")
+            self.assertTrue(res_ok["matched"])
+            self.assertEqual(res_ok["decision"], "DESTINATION_CHECK_PASSED")
+            self.assertNotEqual(res_ok.get("lifecycle_state"), "DESTINATION_VERIFIED")
+
+            # 2) Main-checkout subdirectory inside workspace_root passes
+            c_sub, o_sub, e_sub = _run_cli(
+                [
+                    "verify-destination",
+                    "--handoff-id",
+                    "hoff-ver-1",
+                    "--cwd",
+                    str(repo / "sub"),
+                    "--workspace-root",
+                    str(repo),
+                    "--data-dir",
+                    str(data_dir),
+                ]
+            )
+            self.assertEqual(c_sub, 0, e_sub)
+            res_sub = json.loads(o_sub)
+            self.assertTrue(res_sub["matched"])
+            self.assertEqual(res_sub["decision"], "DESTINATION_CHECK_PASSED")
+            self.assertTrue(res_sub["observed_workspace"]["subdirectory_of_root"])
+
+            # 3) Mismatched path fails with HANDOFF_REGRESSION
+            c_bad_path, o_bad_path, _ = _run_cli(
+                [
+                    "verify-destination",
+                    "--handoff-id",
+                    "hoff-ver-1",
+                    "--cwd",
+                    str(other_repo),
+                    "--workspace-root",
+                    str(repo),
+                    "--data-dir",
+                    str(data_dir),
+                ]
+            )
+            self.assertNotEqual(c_bad_path, 0)
+            res_bad_path = json.loads(o_bad_path)
+            self.assertFalse(res_bad_path["matched"])
+            self.assertEqual(res_bad_path["decision"], "HANDOFF_REGRESSION")
+
+            # 4) Mismatched branch / HEAD fails with HANDOFF_REGRESSION
+            subprocess.run(
+                ["git", "checkout", "-b", "diverged-branch"],
+                cwd=str(repo),
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            (repo / "README.md").write_text("second commit\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=str(repo), check=True, capture_output=True, text=True)
+            subprocess.run(
+                ["git", "commit", "-m", "second"],
+                cwd=str(repo),
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            c_bad_git, o_bad_git, _ = _run_cli(
+                [
+                    "verify-destination",
+                    "--handoff-id",
+                    "hoff-ver-1",
+                    "--cwd",
+                    str(repo),
+                    "--workspace-root",
+                    str(repo),
+                    "--data-dir",
+                    str(data_dir),
+                ]
+            )
+            self.assertNotEqual(c_bad_git, 0)
+            res_bad_git = json.loads(o_bad_git)
+            self.assertFalse(res_bad_git["matched"])
+            self.assertEqual(res_bad_git["decision"], "HANDOFF_REGRESSION")
+
+            # 5) Portable projectless with inline artifact checksum
+            src_portable = root / "src_portable"
+            dst_portable = root / "dst_portable"
+            src_portable.mkdir()
+            dst_portable.mkdir()
+            artifact_content = "portable-payload-utf8-中文\n"
+            artifact_sha = handoff_core.sha256_text(artifact_content)
+            (dst_portable / "payload.txt").write_text(artifact_content, encoding="utf-8")
+
+            c_p_prep, _, e_p_prep = _run_cli(
+                [
+                    "prepare",
+                    "--cwd",
+                    str(src_portable),
+                    "--portable-projectless",
+                    "--handoff-id",
+                    "hoff-ver-portable",
+                    "--data-dir",
+                    str(data_dir),
+                ]
+            )
+            self.assertEqual(c_p_prep, 0, e_p_prep)
+
+            c_p_ok, o_p_ok, e_p_ok = _run_cli(
+                [
+                    "verify-destination",
+                    "--handoff-id",
+                    "hoff-ver-portable",
+                    "--cwd",
+                    str(dst_portable),
+                    "--portable-projectless",
+                    "--artifact",
+                    str(dst_portable / "payload.txt"),
+                    "--expected-artifact-sha256",
+                    artifact_sha,
+                    "--data-dir",
+                    str(data_dir),
+                ]
+            )
+            self.assertEqual(c_p_ok, 0, e_p_ok)
+            res_p_ok = json.loads(o_p_ok)
+            self.assertTrue(res_p_ok["matched"])
+            self.assertEqual(res_p_ok["decision"], "DESTINATION_CHECK_PASSED")
+
+            c_p_bad, o_p_bad, _ = _run_cli(
+                [
+                    "verify-destination",
+                    "--handoff-id",
+                    "hoff-ver-portable",
+                    "--cwd",
+                    str(dst_portable),
+                    "--portable-projectless",
+                    "--artifact",
+                    str(dst_portable / "payload.txt"),
+                    "--expected-artifact-sha256",
+                    "0" * 64,
+                    "--data-dir",
+                    str(data_dir),
+                ]
+            )
+            self.assertNotEqual(c_p_bad, 0)
+            self.assertEqual(json.loads(o_p_bad)["decision"], "HANDOFF_REGRESSION")
+
+    def test_archive_plan_and_archive_result_full_parity(self) -> None:
+        base_flags = [
+            "--destination-verified",
+            "--destination-discoverable",
+            "--destination-opened",
+            "--destination-id",
+            "  dest-id-1  ",
+            "--destination-location",
+            "local",
+            "--destination-host-id",
+            " host-dst ",
+            "--goal-continuity-verified",
+            "--permissions-verified",
+            "--packet-available",
+            "--source-id",
+            " src-id-1 ",
+            "--source-host-id",
+            " host-src ",
+            "--goal-status",
+            "active",
+            "--api-available",
+            "--confirmation-available",
+        ]
+
+        # 1) Authorized -> archive-ready + stripped IDs
+        c1, o1, e1 = _run_cli(["archive-plan", *base_flags, "--authorized"])
+        self.assertEqual(c1, 0, e1)
+        r1 = json.loads(o1)
+        self.assertTrue(r1["archive"])
+        self.assertEqual(r1["decision"], "archive-ready")
+        self.assertEqual(r1["lifecycle_state"], "SOURCE_ARCHIVE_READY")
+        self.assertEqual(r1["destination_id"], "dest-id-1")
+        self.assertEqual(r1["source_id"], "src-id-1")
+        self.assertEqual(r1["source_host_id"], "host-src")
+        self.assertEqual(r1["destination_host_id"], "host-dst")
+
+        # 2) Standing preference
+        c2, o2, _ = _run_cli(["archive-plan", *base_flags, "--standing-preference"])
+        self.assertEqual(c2, 0)
+        self.assertEqual(json.loads(o2)["lifecycle_state"], "SOURCE_ARCHIVE_READY")
+
+        # 3) Idempotent already_archived (even without --authorized / --api-available / --confirmation-available)
+        no_api_flags = [
+            f
+            for f in base_flags
+            if f not in {"--api-available", "--confirmation-available"}
+        ]
+        c3, o3, _ = _run_cli(["archive-plan", *no_api_flags, "--already-archived"])
+        self.assertEqual(c3, 0)
+        r3 = json.loads(o3)
+        self.assertFalse(r3["archive"])
+        self.assertTrue(r3["archived_confirmed"])
+        self.assertEqual(r3["decision"], "archive-confirmed")
+        self.assertEqual(r3["lifecycle_state"], "SOURCE_ARCHIVED_CONFIRMED")
+
+        # 4) Visibility unverified uses underscore status HANDOFF_VISIBILITY_UNVERIFIED
+        no_vis_flags = [f for f in base_flags if f != "--destination-discoverable"]
+        c4, o4, _ = _run_cli(["archive-plan", *no_vis_flags, "--authorized"])
+        self.assertEqual(c4, 0)
+        r4 = json.loads(o4)
+        self.assertFalse(r4["archive"])
+        self.assertEqual(r4["lifecycle_state"], "HANDOFF_VISIBILITY_UNVERIFIED")
+        self.assertFalse(r4["visibility_verified"])
+
+        # 5) Whitespace-only source ID rejected
+        ws_src_flags = [
+            "   " if x == " src-id-1 " else x
+            for x in base_flags
+        ]
+        c5, o5, _ = _run_cli(["archive-plan", *ws_src_flags, "--authorized"])
+        self.assertEqual(c5, 0)
+        r5 = json.loads(o5)
+        self.assertFalse(r5["archive"])
+        self.assertTrue(r5["blockers"])
+
+        # 6) Regression prohibits archival
+        reg_flags = [
+            "--destination-regression" if x == "--destination-verified" else x
+            for x in base_flags
+        ]
+        c6, o6, _ = _run_cli(["archive-plan", *reg_flags, "--authorized"])
+        self.assertEqual(c6, 0)
+        r6 = json.loads(o6)
+        self.assertFalse(r6["archive"])
+        self.assertEqual(r6["lifecycle_state"], "CHECKPOINTED")
+        self.assertFalse(r6["manual_fallback_required"])
+
+        # 7) Active / unknown Goal blocked -> HANDOFF_VERIFIED_WITH_SOURCE_STILL_ACTIVE + manual_fallback_required
+        for g_status in ("active", "unknown"):
+            g_flags = [g_status if x == "active" else x for x in base_flags]
+            c7, o7, _ = _run_cli(["archive-plan", *g_flags])  # missing --authorized
+            self.assertEqual(c7, 0)
+            r7 = json.loads(o7)
+            self.assertFalse(r7["archive"])
+            self.assertEqual(r7["lifecycle_state"], "HANDOFF_VERIFIED_WITH_SOURCE_STILL_ACTIVE")
+            self.assertTrue(r7["manual_fallback_required"])
+            self.assertTrue(r7["goal_auto_resume_risk"])
+
+        # Inactive Goal without authorization -> DESTINATION_VERIFIED
+        for g_status in ("paused", "complete", "blocked", "none"):
+            g_flags = [g_status if x == "active" else x for x in base_flags]
+            c8, o8, _ = _run_cli(["archive-plan", *g_flags])
+            self.assertEqual(c8, 0)
+            r8 = json.loads(o8)
+            self.assertEqual(r8["lifecycle_state"], "DESTINATION_VERIFIED")
+            self.assertFalse(r8["manual_fallback_required"])
+
+        # 8) archive-result parity
+        _, ar_reg, _ = _run_cli(
+            ["archive-result", "--destination-regression", "--goal-status", "active"]
+        )
+        self.assertEqual(json.loads(ar_reg)["decision"], "archive-prohibited")
+        self.assertEqual(json.loads(ar_reg)["lifecycle_state"], "CHECKPOINTED")
+
+        _, ar_unver, _ = _run_cli(
+            ["archive-result", "--goal-status", "unknown", "--archive-confirmed"]
+        )
+        self.assertEqual(json.loads(ar_unver)["decision"], "archive-prohibited")
+
+        _, ar_ok, _ = _run_cli(
+            [
+                "archive-result",
+                "--destination-verified",
+                "--goal-status",
+                "active",
+                "--archive-confirmed",
+            ]
+        )
+        self.assertEqual(json.loads(ar_ok)["lifecycle_state"], "SOURCE_ARCHIVED_CONFIRMED")
+        self.assertTrue(json.loads(ar_ok)["archived_confirmed"])
+
+        _, ar_fail, _ = _run_cli(
+            [
+                "archive-result",
+                "--destination-verified",
+                "--goal-status",
+                "active",
+                "--failure",
+                "API unavailable",
+            ]
+        )
+        ar_fail_obj = json.loads(ar_fail)
+        self.assertEqual(
+            ar_fail_obj["lifecycle_state"],
+            "HANDOFF_VERIFIED_WITH_SOURCE_STILL_ACTIVE",
+        )
+        self.assertTrue(ar_fail_obj["manual_fallback_required"])
+        self.assertTrue(ar_fail_obj["source_auto_resume_risk"])
+
+    def test_validate_usage_status_and_executable_cli(self) -> None:
+        cli_path = SCRIPTS_DIR / "handoff_cli.py"
+        self.assertTrue(cli_path.is_file())
+        self.assertTrue(os.access(cli_path, os.X_OK), "handoff_cli.py must be executable")
+        self.assertEqual(
+            cli_path.read_text(encoding="utf-8").splitlines()[0],
+            "#!/usr/bin/env python3",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkt = root / "pkt.md"
+            pkt.write_text(_make_valid_packet(goal="中文交付目标"), encoding="utf-8")
+
+            proc_val = subprocess.run(
+                [sys.executable, str(cli_path), "validate", str(pkt)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(proc_val.returncode, 0, proc_val.stderr)
+            val_obj = json.loads(proc_val.stdout)
+            self.assertTrue(val_obj["valid"])
+            self.assertEqual(val_obj["goal_status"], "active")
+
+            # usage aggregates valid transcripts and exits non-zero on error (B2)
+            t1 = root / "brain" / "conv-u1" / ".system_generated" / "logs" / "transcript.jsonl"
+            t1.parent.mkdir(parents=True, exist_ok=True)
+            t1.write_text(
+                json.dumps(
+                    {
+                        "step_index": 0,
+                        "type": "PLANNER_RESPONSE",
+                        "input_tokens": 100,
+                        "cache_read_tokens": 50,
+                        "output_tokens": 20,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            c_u_ok, o_u_ok, _ = _run_cli(["usage", str(t1)])
+            self.assertEqual(c_u_ok, 0)
+            u_ok = json.loads(o_u_ok)
+            self.assertEqual(u_ok["usage"]["total_tokens"], 170)
+            self.assertIsNone(u_ok["savings_percent"])
+
+            c_u_bad, o_u_bad, _ = _run_cli(["usage", str(t1), str(root / "missing.jsonl")])
+            self.assertNotEqual(c_u_bad, 0)
+            self.assertFalse(json.loads(o_u_bad)["valid"])
+
+            # status on missing handoff returns 1
+            c_st, _, _ = _run_cli(
+                ["status", "--handoff-id", "hoff-nonexistent", "--data-dir", str(root)]
+            )
+            self.assertNotEqual(c_st, 0)
 
 
 if __name__ == "__main__":

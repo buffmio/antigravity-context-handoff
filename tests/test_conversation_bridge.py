@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -17,6 +19,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import conversation_bridge  # noqa: E402
+import handoff_cli  # noqa: E402
 import handoff_core  # noqa: E402
 
 
@@ -711,6 +714,873 @@ class TestConversationBridge(unittest.TestCase):
                     timeout_sec=0.5,
                     poll_interval=0.05,
                 )
+
+
+def _run_cli(
+    argv: list[str],
+    *,
+    env_overrides: dict[str, str | None] | None = None,
+) -> tuple[int, str, str]:
+    env = os.environ.copy()
+    if env_overrides:
+        for key, value in env_overrides.items():
+            if value is None:
+                env.pop(key, None)
+            else:
+                env[key] = value
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPTS_DIR / "handoff_cli.py"), *argv],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=env,
+        check=False,
+    )
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def _init_git_repo(repo_dir: Path) -> None:
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    for cmd in (
+        ["git", "init", "-b", "main"],
+        ["git", "config", "user.email", "test@example.com"],
+        ["git", "config", "user.name", "Test User"],
+    ):
+        subprocess.run(cmd, cwd=str(repo_dir), check=True, capture_output=True, text=True)
+    (repo_dir / "app.py").write_text("print('ok')\n", encoding="utf-8")
+    (repo_dir / "nested" / "subdir").mkdir(parents=True, exist_ok=True)
+    (repo_dir / "nested" / "subdir" / "leaf.py").write_text("LEAF = True\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=str(repo_dir), check=True, capture_output=True, text=True)
+    subprocess.run(
+        ["git", "commit", "-m", "init"],
+        cwd=str(repo_dir),
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+def _fill_prepared_packet(
+    packet_path: Path,
+    *,
+    goal_status: str = "active",
+    archival_auth: str = "authorized per-handoff",
+) -> str:
+    text = packet_path.read_text(encoding="utf-8")
+    replacements = {
+        "[FILL: concise goal statement]": "Complete Task 5 CLI and verify E2E handshake.",
+        "[FILL: verifiable acceptance criteria]": "- All E2E transaction tests pass cleanly.",
+        "[FILL: exact reply language, e.g. English or 中文]": "English",
+        "[FILL: explicit locale or time zone, e.g. UTC]": "UTC",
+        "[FILL: constraints, invariants, and boundaries]": "- Pure stdlib; never touch .devcontainer/.",
+        "[FILL: active|paused|complete|blocked|none|unknown]": goal_status,
+        "[FILL: authorized | not-authorized | conditional]": archival_auth,
+        "[FILL: open | archive-pending | archived]": "open",
+        "[FILL: goal objective]": "Complete Task 5 transaction state machine.",
+        "[FILL: authorization basis for continuing goal]": "user-approved plan",
+        "[FILL: remaining budget or time/token limits]": "1 session",
+        "[FILL: resume policy on handoff]": "continue from Next action after verification",
+        "[FILL: authorized scope and evidence]": "workspace read/write granted",
+        "[FILL: pending approvals or exclusions]": "none",
+        "[FILL: runtime permissions summary]": "standard workspace permissions",
+        "[FILL: destination permission compatibility check]": "compatible with source workspace",
+        "[FILL: threshold or user request trigger evidence]": "context usage >= 95% with 1 degradation",
+        "[FILL: comparable baseline or none]": "none",
+        "[FILL: VERIFIED — items verified with exact checks]": "VERIFIED — prepare completed",
+        "[FILL: UNVERIFIED — open or unverified items]": "UNVERIFIED — destination handshake pending",
+        "[FILL: failed or discarded approaches]": "None observed",
+        "[FILL: concrete immediate next action]": "Run destination sentinel and proceed.",
+        "[FILL: destination verification sentinel checks]": "Run verify-destination and unit tests.",
+    }
+    for placeholder, val in replacements.items():
+        text = text.replace(placeholder, val)
+    packet_path.write_text(text, encoding="utf-8")
+    return text
+
+
+class TestHandoffTransactionE2E(unittest.TestCase):
+    def setUp(self) -> None:
+        self.mock_server = _MockConversationServer()
+        self.addCleanup(self.mock_server.close)
+        self.tmp_obj = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp_obj.cleanup)
+        self.root = Path(self.tmp_obj.name)
+        self.data_dir = self.root / "plugin_data"
+        self.app_dir = self.root / "app_data"
+        self.env = {
+            "ANTIGRAVITY_LS_ADDRESS": self.mock_server.address,
+            "ANTIGRAVITY_CSRF_TOKEN": "csrf-e2e-token",
+            "ANTIGRAVITY_APP_DATA_DIR": str(self.app_dir),
+            "PLUGIN_DATA": str(self.data_dir),
+        }
+
+    def _start_transcript_materializer(self, *, known_source_ids: set[str]) -> None:
+        stop_event = threading.Event()
+        seen = set(known_source_ids)
+
+        def _watch() -> None:
+            while not stop_event.is_set():
+                with self.mock_server.lock:
+                    conv_ids = list(self.mock_server.conversations.keys())
+                for cid in conv_ids:
+                    if cid in seen:
+                        continue
+                    seen.add(cid)
+                    t_path = conversation_bridge.destination_transcript_path(self.app_dir, cid)
+                    if not t_path.exists():
+                        _write_jsonl(
+                            t_path,
+                            [
+                                {
+                                    "step_index": 0,
+                                    "type": "USER_INPUT",
+                                    "content": "Initial handoff prompt containing HANDOFF VERIFIED instruction.",
+                                }
+                            ],
+                        )
+                stop_event.wait(0.02)
+
+        thread = threading.Thread(target=_watch, daemon=True)
+        thread.start()
+
+        def _stop() -> None:
+            stop_event.set()
+            thread.join(timeout=2.0)
+
+        self.addCleanup(_stop)
+
+    def _register_source(self, source_id: str, project_id: str = "proj-e2e") -> None:
+        with self.mock_server.lock:
+            self.mock_server.conversations[source_id] = {
+                "id": source_id,
+                "metadata": {"projectId": project_id},
+                "annotations": {"title": "Source session", "archived": False, "pinned": False},
+                "state": {"runState": "RUN_STATE_IDLE"},
+            }
+        src_transcript = conversation_bridge.destination_transcript_path(self.app_dir, source_id)
+        _write_jsonl(
+            src_transcript,
+            [
+                {
+                    "step_index": 0,
+                    "type": "PLANNER_RESPONSE",
+                    "model": "gemini-4-hydrogen",
+                    "input_tokens": 50_000,
+                    "cache_read_tokens": 45_000,
+                    "output_tokens": 500,
+                }
+            ],
+        )
+        handoff_core.atomic_write_json(
+            handoff_core.session_state_path(self.data_dir, source_id),
+            {"schema_version": 1, "last_context_tokens": 95_000, "compactions": 1},
+        )
+
+    def test_full_e2e_prepare_validate_dispatch_await_report_close_source(self) -> None:
+        repo = self.root / "repo"
+        _init_git_repo(repo)
+        source_id = "src-e2e-1"
+        self._register_source(source_id, project_id="proj-e2e")
+        self._start_transcript_materializer(known_source_ids={source_id})
+
+        # 1. prepare
+        c_prep, o_prep, e_prep = _run_cli(
+            [
+                "prepare",
+                "--cwd",
+                str(repo),
+                "--workspace-root",
+                str(repo),
+                "--handoff-id",
+                "hoff-e2e-1",
+                "--chain-id",
+                "chain-e2e-1",
+                "--source-id",
+                source_id,
+                "--project-id",
+                "proj-e2e",
+                "--goal",
+                "Complete Task 5 CLI",
+                "--goal-status",
+                "active",
+            ],
+            env_overrides=self.env,
+        )
+        self.assertEqual(c_prep, 0, e_prep)
+        prep = json.loads(o_prep)
+        pkt_path = Path(prep["backup_packet_path"])
+        _fill_prepared_packet(pkt_path, goal_status="active")
+
+        # 2. validate
+        c_val, o_val, e_val = _run_cli(["validate", str(pkt_path)], env_overrides=self.env)
+        self.assertEqual(c_val, 0, e_val)
+        self.assertTrue(json.loads(o_val)["valid"])
+
+        # 3. dispatch
+        c_disp, o_disp, e_disp = _run_cli(
+            [
+                "dispatch",
+                str(pkt_path),
+                "--handoff-id",
+                "hoff-e2e-1",
+                "--cwd",
+                str(repo),
+                "--workspace-root",
+                str(repo),
+                "--archival-authorized",
+                "--standing-authorization",
+                "--wait-transcript-sec",
+                "2.0",
+            ],
+            env_overrides=self.env,
+        )
+        self.assertEqual(c_disp, 0, f"stderr={e_disp} stdout={o_disp}")
+        disp = json.loads(o_disp)
+        dest_id = disp["destination_id"]
+        self.assertTrue(disp["visibility_verified"])
+        self.assertEqual(disp["lifecycle_state"], "VISIBILITY_VERIFIED")
+        self.assertTrue(disp["title"].startswith("Handoff: "))
+        self.assertEqual(disp["link"], f"[{disp['title']}](conversation://{dest_id})")
+
+        create_reqs = [r for r in self.mock_server.requests if r["method"] == "CreateConversation"]
+        self.assertEqual(len(create_reqs), 1)
+        self.assertNotIn("model", create_reqs[0]["body"])
+        self.assertEqual(create_reqs[0]["body"]["tags"], ["context-handoff", "chain:chain-e2e-1"])
+        prompt_sent = create_reqs[0]["body"]["prompt"][0]["text"]
+        self.assertIn("hoff-e2e-1", prompt_sent)
+        self.assertIn("Complete Task 5 CLI", prompt_sent)
+        self.assertIn("Complete Task 5 transaction state machine.", prompt_sent)
+        self.assertIn(str(pkt_path), prompt_sent)
+        self.assertIn("NEVER", prompt_sent.upper())
+
+        # Verify chain ledger recorded timestamp
+        chain_data = handoff_core.read_json_safe(
+            handoff_core.chain_state_path(self.data_dir, "chain-e2e-1")
+        )
+        self.assertIn("last_handoff_at", chain_data)
+
+        # 4. Concurrent source await-handshake + destination verify-destination & report-handshake --wait-source-archive
+        dest_result_holder: list[tuple[int, str, str]] = []
+
+        def _dest_worker() -> None:
+            time.sleep(0.08)
+            c_vd, o_vd, e_vd = _run_cli(
+                [
+                    "verify-destination",
+                    "--handoff-id",
+                    "hoff-e2e-1",
+                    "--cwd",
+                    str(repo),
+                    "--workspace-root",
+                    str(repo),
+                ],
+                env_overrides=self.env,
+            )
+            if c_vd != 0:
+                dest_result_holder.append((c_vd, o_vd, e_vd))
+                return
+            c_rh, o_rh, e_rh = _run_cli(
+                [
+                    "report-handshake",
+                    "--handoff-id",
+                    "hoff-e2e-1",
+                    "--status",
+                    "verified",
+                    "--permissions-verified",
+                    "--goal-continuity-verified",
+                    "--wait-source-archive",
+                    "--timeout",
+                    "5.0",
+                    "--poll-interval",
+                    "0.05",
+                ],
+                env_overrides=self.env,
+            )
+            dest_result_holder.append((c_rh, o_rh, e_rh))
+
+        dest_thread = threading.Thread(target=_dest_worker, daemon=True)
+        dest_thread.start()
+
+        c_await, o_await, e_await = _run_cli(
+            [
+                "await-handshake",
+                "--handoff-id",
+                "hoff-e2e-1",
+                "--timeout",
+                "5.0",
+                "--poll-interval",
+                "0.05",
+            ],
+            env_overrides=self.env,
+        )
+        self.assertEqual(c_await, 0, f"stderr={e_await} stdout={o_await}")
+        await_res = json.loads(o_await)
+        self.assertEqual(await_res["status"], "verified")
+        self.assertEqual(await_res["lifecycle_state"], "HANDSHAKE_VERIFIED")
+        self.assertTrue(await_res["verified"])
+
+        # 5. Source executes close-source while destination is waiting on --wait-source-archive
+        c_close, o_close, e_close = _run_cli(
+            ["close-source", "--handoff-id", "hoff-e2e-1", "--authorized"],
+            env_overrides=self.env,
+        )
+        self.assertEqual(c_close, 0, f"stderr={e_close} stdout={o_close}")
+        close_res = json.loads(o_close)
+        self.assertTrue(close_res["archived_confirmed"])
+        self.assertEqual(close_res["lifecycle_state"], "SOURCE_ARCHIVED_CONFIRMED")
+        self.assertFalse(
+            handoff_core.session_state_path(self.data_dir, source_id).exists(),
+            "Source session health state must be removed on confirmed archive",
+        )
+
+        dest_thread.join(timeout=5.0)
+        self.assertEqual(len(dest_result_holder), 1)
+        c_rh, o_rh, e_rh = dest_result_holder[0]
+        self.assertEqual(c_rh, 0, f"stderr={e_rh} stdout={o_rh}")
+        rh_res = json.loads(o_rh)
+        self.assertTrue(rh_res["proceed"])
+        self.assertTrue(rh_res["source_archived_confirmed"])
+        self.assertEqual(rh_res["lifecycle_state"], "SOURCE_ARCHIVED_CONFIRMED")
+
+        methods = [r["method"] for r in self.mock_server.requests]
+        self.assertIn("UpdateConversation", methods)
+        self.assertNotIn("DeleteConversation", methods)
+
+    def test_dispatch_blocks_linked_worktree_with_copyable_packet(self) -> None:
+        repo = self.root / "main_repo"
+        _init_git_repo(repo)
+        wt = self.root / "wt_isolated"
+        subprocess.run(
+            ["git", "worktree", "add", str(wt), "-b", "wt-isolated"],
+            cwd=str(repo),
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        source_id = "src-wt-1"
+        self._register_source(source_id)
+
+        c_prep, o_prep, _ = _run_cli(
+            [
+                "prepare",
+                "--cwd",
+                str(wt),
+                "--workspace-root",
+                str(repo),
+                "--handoff-id",
+                "hoff-wt-1",
+                "--source-id",
+                source_id,
+            ],
+            env_overrides=self.env,
+        )
+        self.assertEqual(c_prep, 0)
+        pkt_path = Path(json.loads(o_prep)["backup_packet_path"])
+        filled = _fill_prepared_packet(pkt_path)
+
+        self.mock_server.requests.clear()
+        c_disp, o_disp, _ = _run_cli(
+            [
+                "dispatch",
+                str(pkt_path),
+                "--handoff-id",
+                "hoff-wt-1",
+                "--cwd",
+                str(wt),
+                "--workspace-root",
+                str(repo),
+            ],
+            env_overrides=self.env,
+        )
+        self.assertNotEqual(c_disp, 0)
+        disp = json.loads(o_disp)
+        self.assertEqual(disp["lifecycle_state"], "HANDOFF_NEEDS_COMPATIBLE_WORKSPACE")
+        self.assertEqual(disp["packet"], filled)
+        self.assertEqual(
+            [r for r in self.mock_server.requests if r["method"] == "CreateConversation"],
+            [],
+        )
+        self.assertEqual(list(self.mock_server.conversations.keys()), [source_id])
+
+    def test_dispatch_allows_main_checkout_subdirectory(self) -> None:
+        repo = self.root / "repo_subdir"
+        _init_git_repo(repo)
+        subdir = repo / "nested" / "subdir"
+        source_id = "src-sub-1"
+        self._register_source(source_id, project_id="proj-sub")
+        self._start_transcript_materializer(known_source_ids={source_id})
+
+        c_prep, o_prep, _ = _run_cli(
+            [
+                "prepare",
+                "--cwd",
+                str(subdir),
+                "--workspace-root",
+                str(repo),
+                "--handoff-id",
+                "hoff-sub-1",
+                "--source-id",
+                source_id,
+                "--project-id",
+                "proj-sub",
+            ],
+            env_overrides=self.env,
+        )
+        self.assertEqual(c_prep, 0)
+        pkt_path = Path(json.loads(o_prep)["backup_packet_path"])
+        _fill_prepared_packet(pkt_path)
+
+        c_disp, o_disp, e_disp = _run_cli(
+            [
+                "dispatch",
+                str(pkt_path),
+                "--handoff-id",
+                "hoff-sub-1",
+                "--cwd",
+                str(subdir),
+                "--workspace-root",
+                str(repo),
+                "--wait-transcript-sec",
+                "2.0",
+            ],
+            env_overrides=self.env,
+        )
+        self.assertEqual(c_disp, 0, f"stderr={e_disp} stdout={o_disp}")
+        disp = json.loads(o_disp)
+        self.assertTrue(disp["visibility_verified"])
+        self.assertEqual(disp["lifecycle_state"], "VISIBILITY_VERIFIED")
+
+    def test_dispatch_blocks_known_incompatible_permission_and_http_403(self) -> None:
+        repo = self.root / "repo_perm"
+        _init_git_repo(repo)
+        source_id = "src-perm-1"
+        self._register_source(source_id, project_id="proj-perm")
+
+        # Case A: known incompatible permission preflight
+        c_p1, o_p1, _ = _run_cli(
+            [
+                "prepare",
+                "--cwd",
+                str(repo),
+                "--workspace-root",
+                str(repo),
+                "--handoff-id",
+                "hoff-perm-preflight",
+                "--source-id",
+                source_id,
+                "--project-id",
+                "proj-perm",
+            ],
+            env_overrides=self.env,
+        )
+        self.assertEqual(c_p1, 0)
+        pkt1 = Path(json.loads(o_p1)["backup_packet_path"])
+        _fill_prepared_packet(pkt1)
+
+        c_d1, o_d1, _ = _run_cli(
+            [
+                "dispatch",
+                str(pkt1),
+                "--handoff-id",
+                "hoff-perm-preflight",
+                "--cwd",
+                str(repo),
+                "--workspace-root",
+                str(repo),
+                "--known-incompatible-permission",
+                "destination sandbox blocks git push",
+            ],
+            env_overrides=self.env,
+        )
+        self.assertNotEqual(c_d1, 0)
+        self.assertEqual(
+            json.loads(o_d1)["lifecycle_state"],
+            "HANDOFF_NEEDS_COMPATIBLE_PERMISSIONS",
+        )
+        self.assertEqual(
+            [r for r in self.mock_server.requests if r["method"] == "CreateConversation"],
+            [],
+        )
+        self.assertEqual(
+            handoff_core.read_json_safe(
+                handoff_core.handoff_state_path(self.data_dir, "hoff-perm-preflight")
+            )["lifecycle_state"],
+            "HANDOFF_NEEDS_COMPATIBLE_PERMISSIONS",
+        )
+
+        # Case B: HTTP 403 on CreateConversation
+        c_p2, o_p2, _ = _run_cli(
+            [
+                "prepare",
+                "--cwd",
+                str(repo),
+                "--workspace-root",
+                str(repo),
+                "--handoff-id",
+                "hoff-perm-403",
+                "--source-id",
+                source_id,
+                "--project-id",
+                "proj-perm",
+            ],
+            env_overrides=self.env,
+        )
+        self.assertEqual(c_p2, 0)
+        pkt2 = Path(json.loads(o_p2)["backup_packet_path"])
+        _fill_prepared_packet(pkt2)
+
+        self.mock_server.force_403_methods.add("CreateConversation")
+        c_d2, o_d2, _ = _run_cli(
+            [
+                "dispatch",
+                str(pkt2),
+                "--handoff-id",
+                "hoff-perm-403",
+                "--cwd",
+                str(repo),
+                "--workspace-root",
+                str(repo),
+            ],
+            env_overrides=self.env,
+        )
+        self.assertNotEqual(c_d2, 0)
+        d2 = json.loads(o_d2)
+        self.assertEqual(d2["lifecycle_state"], "HANDOFF_NEEDS_COMPATIBLE_PERMISSIONS")
+        self.assertIn("packet", d2)
+        self.assertEqual(list(self.mock_server.conversations.keys()), [source_id])
+
+    def test_provisional_permission_test_never_claims_verified_or_archives(self) -> None:
+        repo = self.root / "repo_prov"
+        _init_git_repo(repo)
+        source_id = "src-prov-1"
+        self._register_source(source_id, project_id="proj-prov")
+        self._start_transcript_materializer(known_source_ids={source_id})
+
+        c_prep, o_prep, _ = _run_cli(
+            [
+                "prepare",
+                "--cwd",
+                str(repo),
+                "--workspace-root",
+                str(repo),
+                "--handoff-id",
+                "hoff-prov-1",
+                "--source-id",
+                source_id,
+                "--project-id",
+                "proj-prov",
+            ],
+            env_overrides=self.env,
+        )
+        self.assertEqual(c_prep, 0)
+        pkt = Path(json.loads(o_prep)["backup_packet_path"])
+        _fill_prepared_packet(pkt)
+
+        c_disp, o_disp, e_disp = _run_cli(
+            [
+                "dispatch",
+                str(pkt),
+                "--handoff-id",
+                "hoff-prov-1",
+                "--cwd",
+                str(repo),
+                "--workspace-root",
+                str(repo),
+                "--provisional-permission-test",
+                "--archival-authorized",
+                "--wait-transcript-sec",
+                "2.0",
+            ],
+            env_overrides=self.env,
+        )
+        self.assertEqual(c_disp, 0, f"stderr={e_disp} stdout={o_disp}")
+        disp = json.loads(o_disp)
+        self.assertTrue(disp["provisional_mode"])
+
+        c_rh, o_rh, e_rh = _run_cli(
+            [
+                "report-handshake",
+                "--handoff-id",
+                "hoff-prov-1",
+                "--status",
+                "verified",
+                "--permissions-verified",
+                "--goal-continuity-verified",
+                "--wait-source-archive",
+            ],
+            env_overrides=self.env,
+        )
+        self.assertEqual(c_rh, 0, e_rh)
+        rh = json.loads(o_rh)
+        self.assertEqual(rh["lifecycle_state"], "PROVISIONAL_PERMISSION_TEST_PASSED")
+        self.assertEqual(rh["provisional_result"], "PROVISIONAL_PERMISSION_TEST_PASSED")
+        self.assertFalse(rh["proceed"])
+
+        # close-source must strictly refuse archival in provisional_mode
+        c_close, o_close, _ = _run_cli(
+            ["close-source", "--handoff-id", "hoff-prov-1", "--authorized"],
+            env_overrides=self.env,
+        )
+        self.assertNotEqual(c_close, 0)
+        close_res = json.loads(o_close)
+        self.assertFalse(close_res["archived_confirmed"])
+        self.assertFalse(
+            self.mock_server.conversations[source_id]["annotations"]["archived"]
+        )
+        self.assertNotIn(
+            "UpdateConversation",
+            [r["method"] for r in self.mock_server.requests],
+        )
+
+    def test_active_goal_unverified_blocks_source_archival(self) -> None:
+        repo = self.root / "repo_goal"
+        _init_git_repo(repo)
+        source_id = "src-goal-1"
+        self._register_source(source_id, project_id="proj-goal")
+        self._start_transcript_materializer(known_source_ids={source_id})
+
+        c_prep, o_prep, _ = _run_cli(
+            [
+                "prepare",
+                "--cwd",
+                str(repo),
+                "--workspace-root",
+                str(repo),
+                "--handoff-id",
+                "hoff-goal-1",
+                "--source-id",
+                source_id,
+                "--project-id",
+                "proj-goal",
+                "--goal-status",
+                "active",
+            ],
+            env_overrides=self.env,
+        )
+        self.assertEqual(c_prep, 0)
+        pkt = Path(json.loads(o_prep)["backup_packet_path"])
+        _fill_prepared_packet(pkt, goal_status="active")
+
+        c_disp, _, e_disp = _run_cli(
+            [
+                "dispatch",
+                str(pkt),
+                "--handoff-id",
+                "hoff-goal-1",
+                "--cwd",
+                str(repo),
+                "--workspace-root",
+                str(repo),
+                "--archival-authorized",
+                "--wait-transcript-sec",
+                "2.0",
+            ],
+            env_overrides=self.env,
+        )
+        self.assertEqual(c_disp, 0, e_disp)
+
+        c_rh, o_rh, e_rh = _run_cli(
+            [
+                "report-handshake",
+                "--handoff-id",
+                "hoff-goal-1",
+                "--status",
+                "goal-unverified",
+                "--permissions-verified",
+            ],
+            env_overrides=self.env,
+        )
+        self.assertEqual(c_rh, 0, e_rh)
+        rh = json.loads(o_rh)
+        self.assertEqual(rh["lifecycle_state"], "HANDOFF_GOAL_UNVERIFIED")
+        self.assertFalse(rh["goal_continuity_verified"])
+
+        c_await, o_await, _ = _run_cli(
+            [
+                "await-handshake",
+                "--handoff-id",
+                "hoff-goal-1",
+                "--timeout",
+                "2.0",
+                "--poll-interval",
+                "0.05",
+            ],
+            env_overrides=self.env,
+        )
+        self.assertEqual(c_await, 0)
+        await_res = json.loads(o_await)
+        self.assertEqual(await_res["status"], "goal-unverified")
+        self.assertFalse(await_res["verified"])
+
+        # close-source must block archival and preserve source with HANDOFF_VERIFIED_WITH_SOURCE_STILL_ACTIVE + manual fallback
+        c_close, o_close, _ = _run_cli(
+            ["close-source", "--handoff-id", "hoff-goal-1", "--authorized"],
+            env_overrides=self.env,
+        )
+        self.assertNotEqual(c_close, 0)
+        close_res = json.loads(o_close)
+        self.assertFalse(close_res["archived_confirmed"])
+        self.assertEqual(
+            close_res["lifecycle_state"],
+            "HANDOFF_VERIFIED_WITH_SOURCE_STILL_ACTIVE",
+        )
+        self.assertTrue(close_res["manual_fallback_required"])
+        self.assertIn(source_id, close_res["manual_fallback_instructions"])
+        self.assertFalse(
+            self.mock_server.conversations[source_id]["annotations"]["archived"]
+        )
+
+    def test_dispatch_title_normalization_cooldown_portable_and_close_source_fallback_and_idempotency(
+        self,
+    ) -> None:
+        repo = self.root / "repo_extra"
+        _init_git_repo(repo)
+        source_id = "src-extra-1"
+        self._register_source(source_id, project_id="proj-extra")
+        self._start_transcript_materializer(known_source_ids={source_id})
+
+        c_p1, o_p1, _ = _run_cli(
+            [
+                "prepare",
+                "--cwd",
+                str(repo),
+                "--workspace-root",
+                str(repo),
+                "--handoff-id",
+                "hoff-extra-1",
+                "--chain-id",
+                "chain-extra-1",
+                "--source-id",
+                source_id,
+                "--project-id",
+                "proj-extra",
+            ],
+            env_overrides=self.env,
+        )
+        self.assertEqual(c_p1, 0)
+        pkt1 = Path(json.loads(o_p1)["backup_packet_path"])
+        _fill_prepared_packet(pkt1, goal_status="active")
+
+        # Custom title starting with "Handoff:" is preserved verbatim and explicit --model is passed
+        c_d1, o_d1, e_d1 = _run_cli(
+            [
+                "dispatch",
+                str(pkt1),
+                "--handoff-id",
+                "hoff-extra-1",
+                "--cwd",
+                str(repo),
+                "--workspace-root",
+                str(repo),
+                "--title",
+                "Handoff: Custom Explicit Title",
+                "--model",
+                "gemini-4-hydrogen-tiered-high",
+                "--archival-authorized",
+                "--wait-transcript-sec",
+                "2.0",
+            ],
+            env_overrides=self.env,
+        )
+        self.assertEqual(c_d1, 0, e_d1)
+        d1 = json.loads(o_d1)
+        self.assertEqual(d1["title"], "Handoff: Custom Explicit Title")
+        self.assertEqual(
+            self.mock_server.requests[-3]["body"].get("model"),
+            "gemini-4-hydrogen-tiered-high",
+        )
+
+        # Second dispatch in same chain within 60m cooldown is deferred without CreateConversation
+        c_p2, o_p2, _ = _run_cli(
+            [
+                "prepare",
+                "--cwd",
+                str(repo),
+                "--workspace-root",
+                str(repo),
+                "--handoff-id",
+                "hoff-extra-2",
+                "--chain-id",
+                "chain-extra-1",
+                "--source-id",
+                source_id,
+                "--project-id",
+                "proj-extra",
+            ],
+            env_overrides=self.env,
+        )
+        self.assertEqual(c_p2, 0)
+        pkt2 = Path(json.loads(o_p2)["backup_packet_path"])
+        _fill_prepared_packet(pkt2, goal_status="active")
+
+        before_creates = len(
+            [r for r in self.mock_server.requests if r["method"] == "CreateConversation"]
+        )
+        c_d2, o_d2, _ = _run_cli(
+            [
+                "dispatch",
+                str(pkt2),
+                "--handoff-id",
+                "hoff-extra-2",
+                "--cwd",
+                str(repo),
+                "--workspace-root",
+                str(repo),
+            ],
+            env_overrides=self.env,
+        )
+        self.assertNotEqual(c_d2, 0)
+        self.assertEqual(json.loads(o_d2)["decision"], "handoff-deferred")
+        self.assertTrue(json.loads(o_d2)["cooldown_active"])
+        after_creates = len(
+            [r for r in self.mock_server.requests if r["method"] == "CreateConversation"]
+        )
+        self.assertEqual(before_creates, after_creates)
+
+        # Mark hoff-extra-1 verified, then fail UpdateConversation -> HANDOFF_VERIFIED_WITH_SOURCE_STILL_ACTIVE
+        c_rh, _, e_rh = _run_cli(
+            [
+                "report-handshake",
+                "--handoff-id",
+                "hoff-extra-1",
+                "--status",
+                "verified",
+                "--permissions-verified",
+                "--goal-continuity-verified",
+            ],
+            env_overrides=self.env,
+        )
+        self.assertEqual(c_rh, 0, e_rh)
+
+        self.mock_server.force_403_methods.add("UpdateConversation")
+        c_cf, o_cf, _ = _run_cli(
+            ["close-source", "--handoff-id", "hoff-extra-1", "--authorized"],
+            env_overrides=self.env,
+        )
+        self.assertNotEqual(c_cf, 0)
+        cf_obj = json.loads(o_cf)
+        self.assertEqual(
+            cf_obj["lifecycle_state"],
+            "HANDOFF_VERIFIED_WITH_SOURCE_STILL_ACTIVE",
+        )
+        self.assertTrue(cf_obj["manual_fallback_required"])
+        self.assertIn(source_id, cf_obj["manual_fallback_instructions"])
+        self.assertTrue(handoff_core.session_state_path(self.data_dir, source_id).exists())
+
+        # Remove 403 and pre-archive on server -> close-source confirms idempotently and cleans up state
+        self.mock_server.force_403_methods.discard("UpdateConversation")
+        with self.mock_server.lock:
+            self.mock_server.conversations[source_id]["annotations"]["archived"] = True
+        c_ci, o_ci, e_ci = _run_cli(
+            ["close-source", "--handoff-id", "hoff-extra-1"],
+            env_overrides=self.env,
+        )
+        self.assertEqual(c_ci, 0, e_ci)
+        ci_obj = json.loads(o_ci)
+        self.assertTrue(ci_obj["archived_confirmed"])
+        self.assertTrue(ci_obj["already_archived"])
+        self.assertEqual(ci_obj["lifecycle_state"], "SOURCE_ARCHIVED_CONFIRMED")
+        self.assertFalse(handoff_core.session_state_path(self.data_dir, source_id).exists())
 
 
 if __name__ == "__main__":
