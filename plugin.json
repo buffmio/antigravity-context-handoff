@@ -1,0 +1,12 @@
+{
+  "name": "context-handoff",
+  "displayName": "Context Handoff",
+  "version": "0.1.0",
+  "description": "Lossless, verified context handoff for long Antigravity conversations with incremental token-pressure hooks and fail-closed transaction state.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Assess current context pressure and decide whether to hand off",
+    "Prepare and dispatch a verified context handoff to a fresh conversation",
+    "Report honest token usage for this conversation"
+  ]
+}
