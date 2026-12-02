@@ -21,6 +21,7 @@ INSTALL_SCRIPT = REPO_ROOT / "scripts" / "install_local.sh"
 
 ALLOWED_PLUGIN_KEYS = frozenset(
     {
+        "$schema",
         "name",
         "displayName",
         "description",
@@ -30,6 +31,8 @@ ALLOWED_PLUGIN_KEYS = frozenset(
         "author",
         "homepage",
         "repository",
+        "license",
+        "keywords",
         "disabled",
     }
 )
@@ -69,6 +72,7 @@ class TestPluginBundle(unittest.TestCase):
         unknown_keys = set(data.keys()) - ALLOWED_PLUGIN_KEYS
         self.assertEqual(unknown_keys, set(), f"Disallowed top-level keys: {unknown_keys}")
 
+        self.assertEqual(data.get("$schema"), "https://antigravity.google/schemas/v1/plugin.json")
         self.assertEqual(data.get("name"), "context-handoff")
         self.assertIsInstance(data.get("displayName"), str)
         self.assertTrue(data["displayName"].strip())
@@ -76,6 +80,13 @@ class TestPluginBundle(unittest.TestCase):
         self.assertTrue(data["description"].strip())
         self.assertIsInstance(data.get("version"), str)
         self.assertRegex(data["version"], r"^\d+\.\d+\.\d+")
+        self.assertEqual(data.get("license"), "MIT")
+        keywords = data.get("keywords")
+        self.assertIsInstance(keywords, list)
+        self.assertTrue(keywords)
+        for keyword in keywords:
+            self.assertIsInstance(keyword, str)
+            self.assertRegex(keyword, r"^[a-z0-9]+(-[a-z0-9]+)*$")
 
         prompts = data.get("suggestedPrompts")
         self.assertIsInstance(prompts, list)
@@ -206,6 +217,10 @@ class TestPluginBundle(unittest.TestCase):
         self.assertTrue(os.access(INSTALL_SCRIPT, os.X_OK), "install_local.sh must be executable")
 
         readme_text = README_MD.read_text(encoding="utf-8")
+        self.assertIn(
+            "agy plugin install https://github.com/buffmio/antigravity-context-handoff",
+            readme_text,
+        )
         self.assertIn("install_local.sh", readme_text)
         self.assertIn("~/.gemini/config/plugins/context-handoff/", readme_text)
         self.assertIn("handoff_cli.py", readme_text)

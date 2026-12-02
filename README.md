@@ -4,17 +4,27 @@ A pure-stdlib Antigravity plugin for detecting context pressure and executing lo
 
 ## Installation
 
-Install or update the plugin into `~/.gemini/config/plugins/context-handoff/`:
+### Via Antigravity CLI (Recommended)
+
+Install directly from GitHub with `agy`:
+
+```bash
+agy plugin install https://github.com/buffmio/antigravity-context-handoff
+```
+
+### Local Development / Manual Install
+
+If you are developing from a local checkout (or running in an environment without the `agy` CLI), install or update directly into `~/.gemini/config/plugins/context-handoff/`:
 
 ```bash
 bash scripts/install_local.sh
 ```
 
-The installer copies only runtime plugin assets (`plugin.json`, `hooks.json`, `README.md`, `LICENSE`, `assets/`, `hooks/`, `skills/`), strips `__pycache__`, preserves executable bits on Python entrypoints, and never touches `~/.gemini/config/config.json` or `.devcontainer/`.
+The local installer copies only runtime plugin assets (`plugin.json`, `hooks.json`, `README.md`, `LICENSE`, `assets/`, `hooks/`, `skills/`), strips `__pycache__`, preserves executable bits on Python entrypoints, and never touches `~/.gemini/config/config.json` or `.devcontainer/`.
 
 ## Architecture
 
-- `plugin.json` — Strictly whitelisted Antigravity plugin manifest (`name: "context-handoff"`, `logo: "assets/logo.svg"`, 3 `suggestedPrompts`).
+- `plugin.json` — Official-schema Antigravity plugin manifest (`name: "context-handoff"`, `logo: "assets/logo.svg"`, `license: "MIT"`, 3 `suggestedPrompts`).
 - `hooks.json` & `hooks/context_health.py` — Passive `SessionStart` / `PreInvocation` hook (3–5s timeout, fail-open, incremental byte-offset `transcript.jsonl` tailing, 85%/95% occupancy and compaction escalation, 8-turn throttle, zero prose/path leakage in state).
 - `skills/context-handoff/SKILL.md` — Concise 8-stage handoff protocol and non-negotiable safety invariants.
 - `skills/context-handoff/scripts/handoff_core.py` — Atomic `flock` + `fsync` state primitives, 15-section packet template/validator, secret scanner, and workspace/git fingerprint inspection.
