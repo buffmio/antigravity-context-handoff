@@ -1263,6 +1263,31 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             }
         )
         return 1
+    except ConversationServiceError as exc:
+        blockers = [f"visibility_rpc_error: {exc}"]
+        _mark_handoff_fields(
+            state_path,
+            visibility_verified=False,
+            visibility_blockers=blockers,
+            lifecycle_state="HANDOFF_VISIBILITY_UNVERIFIED",
+        )
+        _emit(
+            {
+                "command": "dispatch",
+                "handoff_id": handoff_id,
+                "chain_id": chain_id,
+                "source_id": source_id,
+                "destination_id": dest_id,
+                "title": title,
+                "link": f"[{title}](conversation://{dest_id})",
+                "visibility_verified": False,
+                "visibility_blockers": blockers,
+                "lifecycle_state": "HANDOFF_VISIBILITY_UNVERIFIED",
+                "error": str(exc),
+                "packet": packet_text,
+            }
+        )
+        return 1
 
     _mark_handoff_fields(
         state_path,
@@ -2157,11 +2182,27 @@ def _cmd_close_source(args: argparse.Namespace) -> int:
         blockers = list(plan["blockers"])
         if api_probe_error:
             blockers.append(api_probe_error)
+        archival_requested = bool(authorized or standing_preference)
+        lifecycle_state = plan["lifecycle_state"]
+        decision = plan["decision"]
+        manual_fallback_required = bool(plan["manual_fallback_required"])
+
+        if (
+            archival_requested
+            and bool(state.get("destination_verified"))
+            and not bool(state.get("destination_regression"))
+            and visibility_verified
+            and (api_probe_error or not api_available or not confirmation_available)
+        ):
+            lifecycle_state = "HANDOFF_VERIFIED_WITH_SOURCE_STILL_ACTIVE"
+            decision = "handoff-verified-source-still-active"
+            manual_fallback_required = True
+
         locked_update_json(
             state_path,
             lambda cur: {
                 **cur,
-                "lifecycle_state": plan["lifecycle_state"],
+                "lifecycle_state": lifecycle_state,
                 "source_archived_confirmed": False,
                 "closure_blockers": blockers,
                 "updated_at": utc_now_iso(),
@@ -2174,18 +2215,20 @@ def _cmd_close_source(args: argparse.Namespace) -> int:
             "destination_id": dest_id or None,
             "goal_status": goal_status,
             "archived_confirmed": False,
-            "decision": plan["decision"],
-            "lifecycle_state": plan["lifecycle_state"],
+            "decision": decision,
+            "lifecycle_state": lifecycle_state,
             "blockers": blockers,
-            "manual_fallback_required": plan["manual_fallback_required"],
+            "manual_fallback_required": manual_fallback_required,
             "goal_auto_resume_risk": plan["goal_auto_resume_risk"],
         }
-        if plan["manual_fallback_required"]:
+        if manual_fallback_required:
             payload["manual_fallback_instructions"] = _manual_fallback_text(
                 source_id, dest_id, "; ".join(blockers)
             )
         _emit(payload)
-        return 0 if plan["lifecycle_state"] == "DESTINATION_VERIFIED" else 1
+        if archival_requested:
+            return 1
+        return 0 if lifecycle_state == "DESTINATION_VERIFIED" else 1
 
     # Persist closure_intent BEFORE calling UpdateConversation(archived=true)
     intent_ts = utc_now_iso()

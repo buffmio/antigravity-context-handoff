@@ -1582,6 +1582,214 @@ class TestHandoffTransactionE2E(unittest.TestCase):
         self.assertEqual(ci_obj["lifecycle_state"], "SOURCE_ARCHIVED_CONFIRMED")
         self.assertFalse(handoff_core.session_state_path(self.data_dir, source_id).exists())
 
+    def test_close_source_authorized_probe_failure_on_inactive_goal_requires_manual_fallback(
+        self,
+    ) -> None:
+        repo = self.root / "repo_none_goal"
+        _init_git_repo(repo)
+        source_id = "src-none-1"
+        self._register_source(source_id, project_id="proj-none")
+        self._start_transcript_materializer(known_source_ids={source_id})
+
+        c_prep, o_prep, _ = _run_cli(
+            [
+                "prepare",
+                "--cwd",
+                str(repo),
+                "--workspace-root",
+                str(repo),
+                "--handoff-id",
+                "hoff-none-1",
+                "--source-id",
+                source_id,
+                "--project-id",
+                "proj-none",
+                "--goal-status",
+                "none",
+            ],
+            env_overrides=self.env,
+        )
+        self.assertEqual(c_prep, 0)
+        pkt = Path(json.loads(o_prep)["backup_packet_path"])
+        _fill_prepared_packet(pkt, goal_status="none", archival_auth="authorized per-handoff")
+
+        c_disp, _, e_disp = _run_cli(
+            [
+                "dispatch",
+                str(pkt),
+                "--handoff-id",
+                "hoff-none-1",
+                "--cwd",
+                str(repo),
+                "--workspace-root",
+                str(repo),
+                "--wait-transcript-sec",
+                "2.0",
+            ],
+            env_overrides=self.env,
+        )
+        self.assertEqual(c_disp, 0, e_disp)
+
+        c_rh, _, e_rh = _run_cli(
+            [
+                "report-handshake",
+                "--handoff-id",
+                "hoff-none-1",
+                "--status",
+                "verified",
+                "--permissions-verified",
+                "--goal-continuity-verified",
+            ],
+            env_overrides=self.env,
+        )
+        self.assertEqual(c_rh, 0, e_rh)
+
+        # Control: unauthorized close-source on inactive Goal="none" safely skips with exit 0
+        c_unauth, o_unauth, e_unauth = _run_cli(
+            ["close-source", "--handoff-id", "hoff-none-1"],
+            env_overrides=self.env,
+        )
+        self.assertEqual(c_unauth, 0, e_unauth)
+        unauth_obj = json.loads(o_unauth)
+        self.assertEqual(unauth_obj["lifecycle_state"], "DESTINATION_VERIFIED")
+        self.assertFalse(unauth_obj["manual_fallback_required"])
+
+        # Authorized close-source when GetConversation fails with 403 must exit 1 with manual fallback
+        self.mock_server.force_403_methods.add("GetConversation")
+        c_403, o_403, _ = _run_cli(
+            ["close-source", "--handoff-id", "hoff-none-1", "--authorized"],
+            env_overrides=self.env,
+        )
+        self.assertNotEqual(c_403, 0)
+        obj_403 = json.loads(o_403)
+        self.assertFalse(obj_403["archived_confirmed"])
+        self.assertEqual(
+            obj_403["lifecycle_state"],
+            "HANDOFF_VERIFIED_WITH_SOURCE_STILL_ACTIVE",
+        )
+        self.assertTrue(obj_403["manual_fallback_required"])
+        self.assertIn(source_id, obj_403["manual_fallback_instructions"])
+        self.assertTrue(handoff_core.session_state_path(self.data_dir, source_id).exists())
+
+        # Also test connection failure when LS address is missing/unavailable
+        self.mock_server.force_403_methods.discard("GetConversation")
+        no_addr_env = dict(self.env, ANTIGRAVITY_LS_ADDRESS="")
+        c_conn, o_conn, _ = _run_cli(
+            ["close-source", "--handoff-id", "hoff-none-1", "--authorized"],
+            env_overrides=no_addr_env,
+        )
+        self.assertNotEqual(c_conn, 0)
+        obj_conn = json.loads(o_conn)
+        self.assertEqual(
+            obj_conn["lifecycle_state"],
+            "HANDOFF_VERIFIED_WITH_SOURCE_STILL_ACTIVE",
+        )
+        self.assertTrue(obj_conn["manual_fallback_required"])
+        self.assertIn(source_id, obj_conn["manual_fallback_instructions"])
+
+    def test_dispatch_handles_list_conversations_500_as_visibility_unverified(self) -> None:
+        repo = self.root / "repo_list_500"
+        _init_git_repo(repo)
+        source_id = "src-500-1"
+        self._register_source(source_id, project_id="proj-500")
+        self._start_transcript_materializer(known_source_ids={source_id})
+
+        class _FlakyListHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                raw_body = self.rfile.read(length).decode("utf-8")
+                body = json.loads(raw_body) if raw_body else {}
+                method = self.path.rsplit("/", 1)[-1]
+                if method == "CreateConversation":
+                    conv = {
+                        "id": "dest-500-created",
+                        "metadata": {"projectId": body.get("projectId", "")},
+                        "annotations": {"title": body.get("title", ""), "archived": False, "pinned": False},
+                        "state": {"runState": "RUN_STATE_RUNNING"},
+                    }
+                    payload = json.dumps({"conversation": conv}).encode("utf-8")
+                    status = 200
+                elif method == "ListConversations":
+                    payload = json.dumps({"code": "internal", "message": "HTTP 500 boom"}).encode("utf-8")
+                    status = 500
+                else:
+                    payload = json.dumps({"code": "not_found", "message": "not found"}).encode("utf-8")
+                    status = 404
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        flaky_server = ThreadingHTTPServer(("127.0.0.1", 0), _FlakyListHandler)
+        flaky_thread = threading.Thread(target=flaky_server.serve_forever, daemon=True)
+        flaky_thread.start()
+
+        def _close_flaky() -> None:
+            flaky_server.shutdown()
+            flaky_server.server_close()
+            flaky_thread.join(timeout=2.0)
+
+        self.addCleanup(_close_flaky)
+        flaky_addr = f"127.0.0.1:{flaky_server.server_address[1]}"
+        flaky_env = dict(self.env, ANTIGRAVITY_LS_ADDRESS=flaky_addr)
+
+        c_prep, o_prep, _ = _run_cli(
+            [
+                "prepare",
+                "--cwd",
+                str(repo),
+                "--workspace-root",
+                str(repo),
+                "--handoff-id",
+                "hoff-500-1",
+                "--source-id",
+                source_id,
+                "--project-id",
+                "proj-500",
+            ],
+            env_overrides=flaky_env,
+        )
+        self.assertEqual(c_prep, 0)
+        pkt = Path(json.loads(o_prep)["backup_packet_path"])
+        filled = _fill_prepared_packet(pkt, goal_status="none")
+
+        c_disp, o_disp, err_disp = _run_cli(
+            [
+                "dispatch",
+                str(pkt),
+                "--handoff-id",
+                "hoff-500-1",
+                "--cwd",
+                str(repo),
+                "--workspace-root",
+                str(repo),
+            ],
+            env_overrides=flaky_env,
+        )
+        self.assertEqual(c_disp, 1)
+        self.assertEqual(err_disp, "")
+        disp_obj = json.loads(o_disp)
+        self.assertEqual(disp_obj["destination_id"], "dest-500-created")
+        self.assertEqual(disp_obj["lifecycle_state"], "HANDOFF_VISIBILITY_UNVERIFIED")
+        self.assertFalse(disp_obj["visibility_verified"])
+        self.assertIn("conversation://dest-500-created", disp_obj["link"])
+        self.assertEqual(disp_obj["packet"], filled)
+        self.assertTrue(
+            any("visibility_rpc_error" in b for b in disp_obj["visibility_blockers"])
+        )
+
+        persisted = handoff_core.read_json_safe(
+            handoff_core.handoff_state_path(self.data_dir, "hoff-500-1")
+        )
+        self.assertEqual(persisted["lifecycle_state"], "HANDOFF_VISIBILITY_UNVERIFIED")
+        self.assertFalse(persisted["visibility_verified"])
+
 
 if __name__ == "__main__":
     unittest.main()
