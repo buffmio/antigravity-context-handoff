@@ -3,6 +3,8 @@
   "displayName": "Context Handoff",
   "version": "0.1.0",
   "author": "buffmio",
+  "homepage": "https://github.com/buffmio/antigravity-context-handoff",
+  "repository": "https://github.com/buffmio/antigravity-context-handoff",
   "description": "Lossless, verified context handoff for long Antigravity conversations with incremental token-pressure hooks and fail-closed transaction state.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
