@@ -630,50 +630,57 @@ def await_handshake(
         now = time.monotonic()
         if client is not None and (now - last_rpc_check) >= rpc_interval:
             last_rpc_check = now
-            conv = client.get_conversation(dest_id)
-            conv_state = conv.get("state")
-            run_state = conv_state.get("runState") if isinstance(conv_state, dict) else None
-            if run_state in {"RUN_STATE_RUNNING", "RUN_STATE_CANCELLING"}:
-                saw_running = True
-            elif run_state == "RUN_STATE_IDLE" and (
-                saw_running or _transcript_has_planner_response(dest_transcript)
-            ):
-                # Re-check local signals once more before reporting missing.
-                found_after_idle = _check_local_handshake()
-                if found_after_idle is not None:
-                    status, source = found_after_idle
-                    updated = _record_handshake_outcome(
-                        state_path, status=status, source=source
-                    )
+            try:
+                conv = client.get_conversation(dest_id)
+            except PermissionDeniedError:
+                raise
+            except ConversationServiceError:
+                conv = None
+
+            if conv is not None:
+                conv_state = conv.get("state")
+                run_state = conv_state.get("runState") if isinstance(conv_state, dict) else None
+                if run_state in {"RUN_STATE_RUNNING", "RUN_STATE_CANCELLING"}:
+                    saw_running = True
+                elif run_state == "RUN_STATE_IDLE" and (
+                    saw_running or _transcript_has_planner_response(dest_transcript)
+                ):
+                    # Re-check local signals once more before reporting missing.
+                    found_after_idle = _check_local_handshake()
+                    if found_after_idle is not None:
+                        status, source = found_after_idle
+                        updated = _record_handshake_outcome(
+                            state_path, status=status, source=source
+                        )
+                        return {
+                            "handoff_id": handoff_id,
+                            "destination_id": dest_id,
+                            "status": status,
+                            "handshake_status": status,
+                            "lifecycle_state": updated["lifecycle_state"],
+                            "verified": bool(updated.get("destination_verified")),
+                            "source": source,
+                            "elapsed_sec": round(time.monotonic() - start, 3),
+                        }
+
+                    def _mark_missing(current: dict[str, Any]) -> dict[str, Any]:
+                        updated = dict(current)
+                        updated["handshake_status"] = "handshake-missing"
+                        updated["handshake_observed_at"] = utc_now_iso()
+                        updated["destination_verified"] = False
+                        return updated
+
+                    updated = locked_update_json(state_path, _mark_missing)
                     return {
                         "handoff_id": handoff_id,
                         "destination_id": dest_id,
-                        "status": status,
-                        "handshake_status": status,
-                        "lifecycle_state": updated["lifecycle_state"],
-                        "verified": bool(updated.get("destination_verified")),
-                        "source": source,
+                        "status": "handshake-missing",
+                        "handshake_status": "handshake-missing",
+                        "lifecycle_state": updated.get("lifecycle_state", "VISIBILITY_VERIFIED"),
+                        "verified": False,
+                        "source": "run_state_idle",
                         "elapsed_sec": round(time.monotonic() - start, 3),
                     }
-
-                def _mark_missing(current: dict[str, Any]) -> dict[str, Any]:
-                    updated = dict(current)
-                    updated["handshake_status"] = "handshake-missing"
-                    updated["handshake_observed_at"] = utc_now_iso()
-                    updated["destination_verified"] = False
-                    return updated
-
-                updated = locked_update_json(state_path, _mark_missing)
-                return {
-                    "handoff_id": handoff_id,
-                    "destination_id": dest_id,
-                    "status": "handshake-missing",
-                    "handshake_status": "handshake-missing",
-                    "lifecycle_state": updated.get("lifecycle_state", "VISIBILITY_VERIFIED"),
-                    "verified": False,
-                    "source": "run_state_idle",
-                    "elapsed_sec": round(time.monotonic() - start, 3),
-                }
 
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -740,15 +747,20 @@ def wait_for_source_archive(
 
     deadline = start + bounded_timeout
     last_rpc_check = -float("inf")
+    prev_state_confirmed = False
     state_confirmed = False
     api_confirmed = False
 
     while True:
         state = read_json_safe(state_path, default={})
         state_confirmed = _is_state_archive_confirmed(state)
+        state_just_confirmed = state_confirmed and not prev_state_confirmed
+        prev_state_confirmed = state_confirmed
 
         now = time.monotonic()
-        if (now - last_rpc_check) >= rpc_interval or (state_confirmed and not api_confirmed):
+        if (now - last_rpc_check) >= rpc_interval or (
+            state_just_confirmed and not api_confirmed
+        ):
             last_rpc_check = now
             try:
                 conv = client.get_conversation(clean_source_id)

@@ -606,6 +606,112 @@ class TestConversationBridge(unittest.TestCase):
             persisted = handoff_core.read_json_safe(state_path)
             self.assertEqual(persisted["preserve_me"], "keep")
 
+    def test_wait_for_source_archive_throttles_rpc_after_state_confirmed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "plugin_data"
+            handoff_id = "h-throttle-1"
+            source_id = "src-throttle-1"
+
+            self.mock_server.conversations[source_id] = {
+                "id": source_id,
+                "metadata": {"projectId": "proj-1"},
+                "annotations": {"title": "Source", "archived": False},
+                "state": {"runState": "RUN_STATE_IDLE"},
+            }
+            state_path = handoff_core.handoff_state_path(data_dir, handoff_id)
+            handoff_core.locked_update_json(
+                state_path,
+                lambda _: {
+                    "handoff_id": handoff_id,
+                    "source_id": source_id,
+                    "lifecycle_state": "SOURCE_ARCHIVED_CONFIRMED",
+                },
+            )
+
+            self.mock_server.requests.clear()
+            res = conversation_bridge.wait_for_source_archive(
+                self.client,
+                handoff_id=handoff_id,
+                source_id=source_id,
+                data_dir=data_dir,
+                timeout_sec=0.35,
+                poll_interval=0.25,
+            )
+            self.assertFalse(res["proceed"])
+            get_calls = [
+                r for r in self.mock_server.requests if r["method"] == "GetConversation"
+            ]
+            # With timeout=0.35s and rpc_interval=0.25s, expect at most 2 RPC calls (t=0 and t>=0.25s), not ~7.
+            self.assertLessEqual(len(get_calls), 2)
+
+    def test_await_handshake_survives_transient_conversation_service_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "plugin_data"
+            app_dir = root / "app_data"
+            handoff_id = "h-transient-1"
+            dest_id = "dest-transient-1"  # Not registered in mock_server initially -> 404
+
+            state_path = handoff_core.handoff_state_path(data_dir, handoff_id)
+            handoff_core.locked_update_json(
+                state_path,
+                lambda _: {
+                    "handoff_id": handoff_id,
+                    "source_id": "src-1",
+                    "destination_id": dest_id,
+                    "lifecycle_state": "VISIBILITY_VERIFIED",
+                },
+            )
+
+            def _recover_and_report() -> None:
+                time.sleep(0.12)
+                handoff_core.locked_update_json(
+                    state_path,
+                    lambda s: {**s, "handshake_status": "verified"},
+                )
+
+            t = threading.Thread(target=_recover_and_report, daemon=True)
+            t.start()
+            res = conversation_bridge.await_handshake(
+                self.client,
+                handoff_id=handoff_id,
+                destination_id=dest_id,
+                data_dir=data_dir,
+                app_data_dir=app_dir,
+                timeout_sec=2.0,
+                poll_interval=0.05,
+            )
+            t.join(timeout=2.0)
+
+            self.assertEqual(res["status"], "verified")
+            self.assertEqual(res["lifecycle_state"], "HANDSHAKE_VERIFIED")
+            get_calls = [
+                r for r in self.mock_server.requests if r["method"] == "GetConversation"
+            ]
+            self.assertGreaterEqual(len(get_calls), 1)
+
+            # PermissionDeniedError must still propagate immediately.
+            handoff_core.locked_update_json(
+                state_path,
+                lambda s: {
+                    "handoff_id": handoff_id,
+                    "destination_id": dest_id,
+                    "lifecycle_state": "VISIBILITY_VERIFIED",
+                },
+            )
+            self.mock_server.force_403_methods.add("GetConversation")
+            with self.assertRaises(conversation_bridge.PermissionDeniedError):
+                conversation_bridge.await_handshake(
+                    self.client,
+                    handoff_id=handoff_id,
+                    destination_id=dest_id,
+                    data_dir=data_dir,
+                    app_data_dir=app_dir,
+                    timeout_sec=0.5,
+                    poll_interval=0.05,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
