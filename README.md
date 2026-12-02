@@ -149,20 +149,13 @@ antigravity-context-handoff/
 │       ├── handoff_evidence.py         # Fail-closed transcript.jsonl ledger (snapshot/interval)
 │       ├── conversation_bridge.py      # Pure-urllib ConversationService client & watcher
 │       └── handoff_cli.py              # Unified 13-subcommand CLI & transaction state machine
-├── scripts/
-│   └── install_local.sh                # Local runtime installer into ~/.gemini/config/plugins/
-└── tests/                              # 70 pure-stdlib unit & integration tests
+└── scripts/
+    └── install_local.sh                # Local runtime installer into ~/.gemini/config/plugins/
 ```
 
-## Development & Testing
+## Validation
 
-Run the full pure-stdlib test suite with warnings treated as errors:
-
-```bash
-python3 -B -W error -m unittest discover -s tests -v
-```
-
-If you have the Antigravity CLI installed, you can also validate the plugin bundle strictly:
+If you have the Antigravity CLI installed, validate the plugin bundle strictly:
 
 ```bash
 agy plugin validate --strict .
