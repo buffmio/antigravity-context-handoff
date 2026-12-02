@@ -1,0 +1,18 @@
+{
+  "context-handoff-health": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 ./hooks/context_health.py",
+        "timeout": 3
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 ./hooks/context_health.py",
+        "timeout": 5
+      }
+    ]
+  }
+}
