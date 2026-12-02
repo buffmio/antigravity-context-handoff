@@ -2,6 +2,7 @@
   "name": "context-handoff",
   "displayName": "Context Handoff",
   "version": "0.1.0",
+  "author": "buffmio",
   "description": "Lossless, verified context handoff for long Antigravity conversations with incremental token-pressure hooks and fail-closed transaction state.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
