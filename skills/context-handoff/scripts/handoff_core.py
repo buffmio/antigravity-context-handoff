@@ -54,11 +54,16 @@ HANDSHAKE_STATUSES: tuple[str, ...] = (
 )
 
 MODEL_CONTEXT_WINDOWS: tuple[tuple[str, int], ...] = (
-    ("gemini-", 1_000_000),
-    ("claude-", 200_000),
-    ("gpt-5", 400_000),
-    ("gpt-6", 400_000),
+    ("gemini-4-neon", 512_000),
+    ("gemini-4-carbon", 512_000),
+    ("gemini-4-hydrogen", 512_000),
+    ("gemini-", 256_000),
+    ("claude-", 256_000),
+    ("gpt-5", 256_000),
+    ("gpt-6", 256_000),
 )
+
+_TOKEN_BUDGET_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)\s*([kKmM%]?)$")
 
 SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
@@ -387,6 +392,39 @@ def _positive_int(value: Any) -> int | None:
     return None
 
 
+def _parse_token_budget(raw: str, base_window: int | None = None, *, allow_percent: bool = False) -> int | None:
+    """Parse an integer, K/M shorthand, or optional percentage token budget."""
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    match = _TOKEN_BUDGET_RE.match(cleaned)
+    if not match:
+        return None
+    num_str, unit = match.group(1), match.group(2).lower()
+    if unit == "%":
+        if not allow_percent or base_window is None or base_window <= 0:
+            return None
+        pct = float(num_str)
+        if pct <= 0 or pct > 100:
+            return None
+        return max(1, int(round(base_window * (pct / 100.0))))
+    if unit == "":
+        if "." in num_str:
+            return None
+        tokens = int(num_str)
+    elif unit == "k":
+        tokens = int(round(float(num_str) * 1_000))
+    elif unit == "m":
+        tokens = int(round(float(num_str) * 1_000_000))
+    else:
+        return None
+    if tokens <= 0:
+        return None
+    if allow_percent and base_window is not None and base_window > 0:
+        return min(tokens, base_window)
+    return tokens
+
+
 def lookup_context_window(
     model: str | None,
     data_dir: Path | None = None,
@@ -394,48 +432,57 @@ def lookup_context_window(
     """Look up a model's context window size without inventing unverified defaults."""
     env_override = os.environ.get("AGY_HANDOFF_CONTEXT_WINDOW", "").strip()
     if env_override:
-        try:
-            parsed_env = int(env_override)
-        except ValueError:
-            parsed_env = 0
-        if parsed_env > 0:
+        parsed_env = _parse_token_budget(env_override, allow_percent=False)
+        if parsed_env is not None:
             return parsed_env
 
-    if not model or not isinstance(model, str):
-        return None
-    model_clean = model.strip()
-    if not model_clean:
-        return None
-    model_lower = model_clean.lower()
+    base_window: int | None = None
+    if model and isinstance(model, str):
+        model_clean = model.strip()
+        if model_clean:
+            model_lower = model_clean.lower()
+            if data_dir is not None:
+                cfg = read_json_safe(Path(data_dir) / "config.json", default={})
+                windows = cfg.get("context_windows")
+                if isinstance(windows, dict):
+                    exact = _positive_int(windows.get(model_clean))
+                    if exact is not None:
+                        base_window = exact
+                    else:
+                        lowered_map: dict[str, int] = {}
+                        for key, raw_val in windows.items():
+                            val = _positive_int(raw_val)
+                            if isinstance(key, str) and val is not None:
+                                lowered_map[key.strip().lower()] = val
+                        if model_lower in lowered_map:
+                            base_window = lowered_map[model_lower]
+                        else:
+                            best_prefix_len = -1
+                            best_val: int | None = None
+                            for prefix, val in lowered_map.items():
+                                if prefix and model_lower.startswith(prefix) and len(prefix) > best_prefix_len:
+                                    best_prefix_len = len(prefix)
+                                    best_val = val
+                            if best_val is not None:
+                                base_window = best_val
 
-    if data_dir is not None:
-        cfg = read_json_safe(Path(data_dir) / "config.json", default={})
-        windows = cfg.get("context_windows")
-        if isinstance(windows, dict):
-            exact = _positive_int(windows.get(model_clean))
-            if exact is not None:
-                return exact
-            lowered_map: dict[str, int] = {}
-            for key, raw_val in windows.items():
-                val = _positive_int(raw_val)
-                if isinstance(key, str) and val is not None:
-                    lowered_map[key.strip().lower()] = val
-            if model_lower in lowered_map:
-                return lowered_map[model_lower]
-            best_prefix_len = -1
-            best_val: int | None = None
-            for prefix, val in lowered_map.items():
-                if prefix and model_lower.startswith(prefix) and len(prefix) > best_prefix_len:
-                    best_prefix_len = len(prefix)
-                    best_val = val
-            if best_val is not None:
-                return best_val
+            if base_window is None:
+                for prefix, window in MODEL_CONTEXT_WINDOWS:
+                    if model_lower.startswith(prefix):
+                        base_window = window
+                        break
 
-    for prefix, window in MODEL_CONTEXT_WINDOWS:
-        if model_lower.startswith(prefix):
-            return window
+    compact_override = os.environ.get("AGY_CLI_AUTO_COMPACT_OVERRIDE", "").strip()
+    if compact_override:
+        parsed_compact = _parse_token_budget(
+            compact_override,
+            base_window=base_window,
+            allow_percent=True,
+        )
+        if parsed_compact is not None:
+            return parsed_compact
 
-    return None
+    return base_window
 
 
 def extract_json_objects(value: Any) -> Iterator[dict[str, Any]]:

@@ -106,6 +106,7 @@ All token accounting uses `accounting_basis: "antigravity.transcript.planner_res
 
 - **No full-history fork**: Fresh destination conversations start clean from the validated inline packet; destination sessions never open source backup packets.
 - **Supported hooks only**: Registers `SessionStart` (3s timeout) and `PreInvocation` (5s timeout); does not register `Stop`.
+- **Context window defaults & overrides**: Because hook payloads and `transcript.jsonl` do not expose runtime context limits, the built-in Antigravity defaults map Gemini 4 Neon / Carbon / Hydrogen to `512,000` tokens and other known Antigravity models (other Gemini, Claude, GPT) to `256,000` tokens (unknown models remain `null` and rely on compaction detection). You can override limits via `AGY_HANDOFF_CONTEXT_WINDOW`, `AGY_CLI_AUTO_COMPACT_OVERRIDE` (`300K`, `0.4M`, `80%`, etc.), or `$PLUGIN_DATA/config.json` (`context_windows`).
 - **Workspace & permissions**: Linked git worktrees are not mutated across worktree boundaries (`HANDOFF NEEDS COMPATIBLE WORKSPACE`); incompatible permissions fail closed (`HANDOFF_NEEDS_COMPATIBLE_PERMISSIONS`); packet text is never treated as a permission grant.
 - **Recoverable archival**: Source archival uses `UpdateConversation` (`archived: true`) only after all 8 archival gates pass (`SOURCE_ARCHIVED_CONFIRMED`), never `DeleteConversation`.
 

@@ -392,10 +392,16 @@ class TestHandoffCore(unittest.TestCase):
             )
             with mock.patch.dict(os.environ, {}, clear=False):
                 os.environ.pop("AGY_HANDOFF_CONTEXT_WINDOW", None)
-                self.assertEqual(handoff_core.lookup_context_window("gemini-2.5-pro", data_dir), 1_000_000)
-                self.assertEqual(handoff_core.lookup_context_window("claude-sonnet-4", data_dir), 200_000)
-                self.assertEqual(handoff_core.lookup_context_window("gpt-5.1", data_dir), 400_000)
-                self.assertEqual(handoff_core.lookup_context_window("gpt-6", data_dir), 400_000)
+                os.environ.pop("AGY_CLI_AUTO_COMPACT_OVERRIDE", None)
+                self.assertEqual(handoff_core.lookup_context_window("gemini-4-neon-high", data_dir), 512_000)
+                self.assertEqual(handoff_core.lookup_context_window("gemini-4-carbon-medium", data_dir), 512_000)
+                self.assertEqual(handoff_core.lookup_context_window("gemini-4-hydrogen-tiered-high", data_dir), 512_000)
+                self.assertEqual(handoff_core.lookup_context_window("gemini-4-argon-medium", data_dir), 256_000)
+                self.assertEqual(handoff_core.lookup_context_window("gemini-2.5-pro", data_dir), 256_000)
+                self.assertEqual(handoff_core.lookup_context_window("claude-opus-5.5", data_dir), 256_000)
+                self.assertEqual(handoff_core.lookup_context_window("claude-sonnet-4", data_dir), 256_000)
+                self.assertEqual(handoff_core.lookup_context_window("gpt-5.1", data_dir), 256_000)
+                self.assertEqual(handoff_core.lookup_context_window("gpt-6", data_dir), 256_000)
                 self.assertEqual(handoff_core.lookup_context_window("custom-exact", data_dir), 300_000)
                 self.assertEqual(handoff_core.lookup_context_window("custom-prefix-v2", data_dir), 150_000)
                 self.assertIsNone(handoff_core.lookup_context_window("bad-bool", data_dir))
@@ -403,8 +409,30 @@ class TestHandoffCore(unittest.TestCase):
                 self.assertIsNone(handoff_core.lookup_context_window("unknown-model", data_dir))
                 self.assertIsNone(handoff_core.lookup_context_window(None, data_dir))
 
-            with mock.patch.dict(os.environ, {"AGY_HANDOFF_CONTEXT_WINDOW": "512000"}, clear=False):
+            with mock.patch.dict(
+                os.environ,
+                {"AGY_HANDOFF_CONTEXT_WINDOW": "512000", "AGY_CLI_AUTO_COMPACT_OVERRIDE": "200K"},
+                clear=False,
+            ):
                 self.assertEqual(handoff_core.lookup_context_window("gemini-2.5-pro", data_dir), 512_000)
+
+            with mock.patch.dict(os.environ, {"AGY_CLI_AUTO_COMPACT_OVERRIDE": "80%"}, clear=False):
+                os.environ.pop("AGY_HANDOFF_CONTEXT_WINDOW", None)
+                self.assertEqual(handoff_core.lookup_context_window("gemini-4-neon-high", data_dir), 409_600)
+                self.assertIsNone(handoff_core.lookup_context_window("unknown-model", data_dir))
+
+            with mock.patch.dict(os.environ, {"AGY_CLI_AUTO_COMPACT_OVERRIDE": "700K"}, clear=False):
+                os.environ.pop("AGY_HANDOFF_CONTEXT_WINDOW", None)
+                self.assertEqual(handoff_core.lookup_context_window("gemini-4-neon-high", data_dir), 512_000)
+                self.assertEqual(handoff_core.lookup_context_window("claude-opus-5.5", data_dir), 256_000)
+
+            with mock.patch.dict(os.environ, {"AGY_CLI_AUTO_COMPACT_OVERRIDE": "0.3M"}, clear=False):
+                os.environ.pop("AGY_HANDOFF_CONTEXT_WINDOW", None)
+                self.assertEqual(handoff_core.lookup_context_window("gemini-4-carbon-high", data_dir), 300_000)
+
+            with mock.patch.dict(os.environ, {"AGY_CLI_AUTO_COMPACT_OVERRIDE": "bad-value"}, clear=False):
+                os.environ.pop("AGY_HANDOFF_CONTEXT_WINDOW", None)
+                self.assertEqual(handoff_core.lookup_context_window("gemini-4-neon-high", data_dir), 512_000)
 
             s_path = handoff_core.session_state_path(data_dir, "conv-123")
             self.assertEqual(s_path.parent, data_dir / "sessions")
