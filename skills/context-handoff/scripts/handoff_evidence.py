@@ -17,9 +17,11 @@ if str(_SCRIPT_DIR) not in sys.path:
 from handoff_core import (  # noqa: E402
     ACCOUNTING_BASIS,
     GOAL_STATUSES,
-    extract_json_objects,
+    extract_tool_json_objects,
+    load_transcript_full_contents,
     parse_iso_utc,
     utc_now_iso,
+    write_verified_json,
 )
 
 USAGE_FIELDS: tuple[str, ...] = (
@@ -307,43 +309,6 @@ class AntigravityTranscriptLedger:
         }
 
 
-def _load_full_contents(transcript_path: Path) -> dict[int, str]:
-    full_path = transcript_path.parent / "transcript_full.jsonl"
-    if not full_path.is_file():
-        return {}
-    mapping: dict[int, str] = {}
-    with open(full_path, "r", encoding="utf-8") as handle:
-        for lineno, raw_line in enumerate(handle, start=1):
-            stripped = raw_line.strip()
-            if not stripped:
-                continue
-            try:
-                obj = json.loads(stripped)
-            except json.JSONDecodeError as exc:
-                raise ValueError(
-                    f"Malformed JSONL in {full_path.name} at line {lineno}: {exc}"
-                ) from exc
-            if not isinstance(obj, dict):
-                raise ValueError(
-                    f"Transcript line {lineno} in {full_path.name} must be a JSON object"
-                )
-            idx = obj.get("step_index")
-            content = obj.get("content")
-            if type(idx) is int and idx >= 0 and isinstance(content, str):
-                mapping[idx] = content
-    return mapping
-
-
-def _extract_receipt_objects(content: Any) -> list[dict[str, Any]]:
-    if not isinstance(content, str) or not content.strip():
-        return []
-    objs = list(extract_json_objects(content))
-    if not objs and "Command output:" in content:
-        after_header = content.split("Command output:", 1)[1]
-        objs = list(extract_json_objects(after_header))
-    return objs
-
-
 def _sanitize_receipt(obj: dict[str, Any]) -> dict[str, Any]:
     receipt: dict[str, Any] = {}
     for key in SAFE_RECEIPT_KEYS:
@@ -419,7 +384,9 @@ def snapshot(
             step_type = step.get("type")
             upper_type = step_type.strip().upper() if isinstance(step_type, str) else ""
 
-            if upper_type == "PLANNER_RESPONSE":
+            if upper_type == "USER_INPUT":
+                pending_tool_calls = []
+            elif upper_type == "PLANNER_RESPONSE":
                 raw_calls = step.get("tool_calls")
                 pending_tool_calls = (
                     list(raw_calls) if isinstance(raw_calls, list) else []
@@ -437,13 +404,13 @@ def snapshot(
                 truncated_fields = step.get("truncated_fields")
                 if isinstance(truncated_fields, list) and "content" in truncated_fields:
                     if full_contents is None:
-                        full_contents = _load_full_contents(resolved)
+                        full_contents = load_transcript_full_contents(resolved, strict=True)
                     step_idx = step.get("step_index")
                     if type(step_idx) is int and step_idx in full_contents:
                         content = full_contents[step_idx]
 
                 seen_in_step: list[dict[str, Any]] = []
-                for obj in _extract_receipt_objects(content):
+                for obj in extract_tool_json_objects(content):
                     sanitized = _sanitize_receipt(obj)
                     if sanitized and sanitized not in seen_in_step:
                         seen_in_step.append(sanitized)
@@ -583,15 +550,6 @@ def _has_verified_handshake(events: list[dict[str, Any]]) -> bool:
     return False
 
 
-def _write_verified_json(output_path: Path, data: dict[str, Any]) -> None:
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    rendered = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-    output_path.write_text(rendered, encoding="utf-8")
-    readback = json.loads(output_path.read_text(encoding="utf-8"))
-    if readback != data:
-        raise ValueError(f"UTF-8 output readback mismatch for {output_path}")
-
-
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="handoff_evidence.py",
@@ -661,7 +619,7 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError(f"Unsupported subcommand: {args.subcommand}")
 
         if args.output:
-            _write_verified_json(Path(args.output), data)
+            write_verified_json(Path(args.output), data)
 
         print(json.dumps(data, ensure_ascii=False, indent=2))
         return 0

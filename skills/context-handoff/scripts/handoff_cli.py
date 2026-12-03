@@ -8,8 +8,10 @@ import hashlib
 import json
 import os
 import re
+import select
 import subprocess
 import sys
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -29,6 +31,8 @@ from conversation_bridge import (  # noqa: E402
 )
 from handoff_core import (  # noqa: E402
     GOAL_STATUSES,
+    HANDSHAKE_STATUS_TO_LIFECYCLE,
+    HANDSHAKE_STATUS_TO_MARKER,
     HANDSHAKE_STATUSES,
     TEMPLATE,
     handoff_state_path,
@@ -42,23 +46,14 @@ from handoff_core import (  # noqa: E402
     session_state_path,
     utc_now_iso,
     validate_packet_text,
+    write_verified_json,
 )
 from handoff_evidence import aggregate_usage, snapshot  # noqa: E402
 
 _GIT_TIMEOUT_SEC = 10.0
 
-_STATUS_TO_MARKER: dict[str, str] = {
-    "verified": "HANDOFF VERIFIED",
-    "regression": "HANDOFF REGRESSION",
-    "needs-compatible-permissions": "HANDOFF NEEDS COMPATIBLE PERMISSIONS",
-    "goal-unverified": "HANDOFF GOAL UNVERIFIED",
-}
-_STATUS_TO_LIFECYCLE: dict[str, str] = {
-    "verified": "HANDSHAKE_VERIFIED",
-    "regression": "HANDOFF_REGRESSION",
-    "needs-compatible-permissions": "HANDOFF_NEEDS_COMPATIBLE_PERMISSIONS",
-    "goal-unverified": "HANDOFF_GOAL_UNVERIFIED",
-}
+_STATUS_TO_MARKER: dict[str, str] = HANDSHAKE_STATUS_TO_MARKER
+_STATUS_TO_LIFECYCLE: dict[str, str] = HANDSHAKE_STATUS_TO_LIFECYCLE
 _HEADER_LINE_RE = re.compile(r"^(?:-\s*)?([A-Za-z][A-Za-z0-9 _-]*?)\s*:\s*(.+?)\s*$")
 
 
@@ -121,29 +116,35 @@ def _hash_git_diff(repo_root: Path, *, unborn_head: bool) -> str | None:
             diff_cmd,
             cwd=str(repo_root),
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
         )
     except OSError:
         return None
 
     hasher = hashlib.sha256()
     assert proc.stdout is not None
-    assert proc.stderr is not None
+    deadline = time.monotonic() + _GIT_TIMEOUT_SEC
+    fd = proc.stdout.fileno()
     try:
         while True:
-            chunk = proc.stdout.read(65_536)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(diff_cmd, _GIT_TIMEOUT_SEC)
+            ready, _, _ = select.select([fd], [], [], remaining)
+            if not ready:
+                raise subprocess.TimeoutExpired(diff_cmd, _GIT_TIMEOUT_SEC)
+            chunk = os.read(fd, 65_536)
             if not chunk:
                 break
             hasher.update(chunk)
-        proc.stderr.read()
-        rc = proc.wait(timeout=_GIT_TIMEOUT_SEC)
+        wait_remaining = max(0.0, deadline - time.monotonic())
+        rc = proc.wait(timeout=wait_remaining)
     except (OSError, subprocess.SubprocessError):
         proc.kill()
         proc.wait()
         return None
     finally:
         proc.stdout.close()
-        proc.stderr.close()
 
     return hasher.hexdigest() if rc == 0 else None
 
@@ -803,16 +804,43 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
     return 0
 
 
+_TITLE_MD_PREFIX_RE = re.compile(
+    r"^(?:>+\s*|#{1,6}\s+|[-*+]\s+(?:\[[ xX]\]\s+)?|\d+[.)]\s+)"
+)
+_TITLE_HR_RE = re.compile(r"^[-*_]{3,}$")
+_TITLE_BOLD_RE = re.compile(r"\*\*(.+?)\*\*")
+_TITLE_GOAL_LABEL_RE = re.compile(r"^(?:goal|目标)\s*[:：]\s*(?=\S)", re.IGNORECASE)
+
+
+def _clean_goal_title_line(raw_line: str) -> str:
+    line = raw_line.strip()
+    if not line or _TITLE_HR_RE.match(line):
+        return ""
+    while True:
+        stripped = _TITLE_MD_PREFIX_RE.sub("", line).strip()
+        if stripped == line:
+            break
+        line = stripped
+    if not line or line in {"-", "*", "+"}:
+        return ""
+    line = _TITLE_BOLD_RE.sub(r"\1", line)
+    line = _TITLE_GOAL_LABEL_RE.sub("", line).strip()
+    return re.sub(r"\s+", " ", line).strip()
+
+
 def _normalize_handoff_title(explicit_title: str | None, sections: dict[str, str]) -> str:
     if explicit_title and explicit_title.strip():
         raw = explicit_title.strip()
         return raw if raw.startswith("Handoff:") else f"Handoff: {raw}"
 
     goal_body = sections.get("Goal & Acceptance Criteria", "")
-    first_line = next((ln.strip() for ln in goal_body.splitlines() if ln.strip()), "")
+    first_line = next(
+        (cleaned for ln in goal_body.splitlines() if (cleaned := _clean_goal_title_line(ln))),
+        "",
+    )
     if first_line.startswith("Handoff:"):
         return first_line[:80].rstrip()
-    short_goal = re.sub(r"\s+", " ", first_line).strip() or "Context transfer"
+    short_goal = first_line or "Context transfer"
     if len(short_goal) > 64:
         short_goal = short_goal[:61].rstrip() + "..."
     return f"Handoff: {short_goal}"
@@ -1825,16 +1853,9 @@ def _cmd_usage(args: argparse.Namespace) -> int:
     if args.output:
         out_path = Path(args.output).expanduser()
         try:
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            out_path.write_text(
-                json.dumps(result, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8",
-            )
-            readback = json.loads(out_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+            write_verified_json(out_path, result)
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
             return _error("usage", f"Failed to write or read back usage output {out_path}: {exc}")
-        if readback != result:
-            return _error("usage", f"UTF-8 output readback mismatch for {out_path}")
     _emit(result)
     return exit_code
 

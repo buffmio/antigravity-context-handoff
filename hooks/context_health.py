@@ -15,9 +15,6 @@ if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
 from handoff_core import (  # noqa: E402
-    DEFAULT_BURST_L2_RATIO,
-    DEFAULT_L1_RATIO,
-    DEFAULT_L2_RATIO,
     locked_update_json,
     parse_iso_utc,
     read_json_safe,
@@ -37,9 +34,6 @@ from handoff_evidence import (  # noqa: E402
 
 SCHEMA_VERSION = 1
 STALE_SESSION_DAYS = 30
-L1_RATIO_THRESHOLD = DEFAULT_L1_RATIO
-L2_RATIO_THRESHOLD = DEFAULT_L2_RATIO
-BURST_L2_RATIO_THRESHOLD = DEFAULT_BURST_L2_RATIO
 L2_COMPACTION_THRESHOLD = 1
 BURST_WINDOW_SIZE = 5
 REMINDER_TURN_INTERVAL = 8

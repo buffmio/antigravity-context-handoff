@@ -18,9 +18,12 @@ if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
 from handoff_core import (  # noqa: E402
+    HANDSHAKE_STATUS_TO_LIFECYCLE,
+    HANDSHAKE_STATUS_TO_MARKER,
     HANDSHAKE_STATUSES,
-    extract_json_objects,
+    extract_tool_json_objects,
     handoff_state_path,
+    load_transcript_full_contents,
     locked_update_json,
     read_json_safe,
     resolve_app_data_dir,
@@ -30,19 +33,9 @@ from handoff_core import (  # noqa: E402
 MAX_WAIT_SECONDS = 60.0
 _LOCAL_CHECK_SLICE_SECONDS = 0.05
 
-_MARKER_TO_STATUS: dict[str, str] = {
-    "HANDOFF VERIFIED": "verified",
-    "HANDOFF REGRESSION": "regression",
-    "HANDOFF NEEDS COMPATIBLE PERMISSIONS": "needs-compatible-permissions",
-    "HANDOFF GOAL UNVERIFIED": "goal-unverified",
-}
-_STATUS_TO_MARKER: dict[str, str] = {v: k for k, v in _MARKER_TO_STATUS.items()}
-_STATUS_TO_LIFECYCLE: dict[str, str] = {
-    "verified": "HANDSHAKE_VERIFIED",
-    "regression": "HANDOFF_REGRESSION",
-    "needs-compatible-permissions": "HANDOFF_NEEDS_COMPATIBLE_PERMISSIONS",
-    "goal-unverified": "HANDOFF_GOAL_UNVERIFIED",
-}
+_STATUS_TO_MARKER: dict[str, str] = HANDSHAKE_STATUS_TO_MARKER
+_MARKER_TO_STATUS: dict[str, str] = {v: k for k, v in _STATUS_TO_MARKER.items()}
+_STATUS_TO_LIFECYCLE: dict[str, str] = HANDSHAKE_STATUS_TO_LIFECYCLE
 _LIFECYCLE_TO_STATUS: dict[str, str] = {v: k for k, v in _STATUS_TO_LIFECYCLE.items()}
 
 _MARKER_LINE_RE = re.compile(
@@ -368,29 +361,6 @@ def verify_destination_visibility(
     }
 
 
-def _load_full_contents(transcript_path: Path) -> dict[int, str]:
-    full_path = transcript_path.parent / "transcript_full.jsonl"
-    if not full_path.is_file():
-        return {}
-    mapping: dict[int, str] = {}
-    with open(full_path, "r", encoding="utf-8") as handle:
-        for raw_line in handle:
-            stripped = raw_line.strip()
-            if not stripped:
-                continue
-            try:
-                obj = json.loads(stripped)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(obj, dict):
-                continue
-            idx = obj.get("step_index")
-            content = obj.get("content")
-            if type(idx) is int and idx >= 0 and isinstance(content, str):
-                mapping[idx] = content
-    return mapping
-
-
 def _resolve_step_content(
     step: dict[str, Any],
     transcript_path: Path,
@@ -400,20 +370,11 @@ def _resolve_step_content(
     truncated = step.get("truncated_fields")
     if isinstance(truncated, list) and "content" in truncated:
         if full_contents is None:
-            full_contents = _load_full_contents(transcript_path)
+            full_contents = load_transcript_full_contents(transcript_path, strict=False)
         idx = step.get("step_index")
         if type(idx) is int and idx in full_contents:
             content = full_contents[idx]
     return content, full_contents
-
-
-def _extract_tool_json_objects(content: Any) -> list[dict[str, Any]]:
-    if not isinstance(content, str) or not content.strip():
-        return []
-    objs = list(extract_json_objects(content))
-    if not objs and "Command output:" in content:
-        objs = list(extract_json_objects(content.split("Command output:", 1)[1]))
-    return objs
 
 
 def _iter_transcript_steps(transcript_path: Path) -> list[dict[str, Any]]:
@@ -493,7 +454,7 @@ def scan_destination_handshake(transcript_path: Path) -> dict[str, Any] | None:
                 continue
 
             content, full_contents = _resolve_step_content(step, target, full_contents)
-            for obj in _extract_tool_json_objects(content):
+            for obj in extract_tool_json_objects(content):
                 cmd = obj.get("command")
                 if cmd is not None and cmd != "report-handshake":
                     continue

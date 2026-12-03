@@ -47,6 +47,20 @@ HANDSHAKE_STATUSES: tuple[str, ...] = (
     "goal-unverified",
 )
 
+HANDSHAKE_STATUS_TO_MARKER: dict[str, str] = {
+    "verified": "HANDOFF VERIFIED",
+    "regression": "HANDOFF REGRESSION",
+    "needs-compatible-permissions": "HANDOFF NEEDS COMPATIBLE PERMISSIONS",
+    "goal-unverified": "HANDOFF GOAL UNVERIFIED",
+}
+
+HANDSHAKE_STATUS_TO_LIFECYCLE: dict[str, str] = {
+    "verified": "HANDSHAKE_VERIFIED",
+    "regression": "HANDOFF_REGRESSION",
+    "needs-compatible-permissions": "HANDOFF_NEEDS_COMPATIBLE_PERMISSIONS",
+    "goal-unverified": "HANDOFF_GOAL_UNVERIFIED",
+}
+
 MODEL_CONTEXT_WINDOWS: tuple[tuple[str, int], ...] = (
     ("gemini-4-neon", 512_000),
     ("gemini-4-carbon", 512_000),
@@ -179,6 +193,9 @@ TEMPLATE = """# Context Handoff Packet
 _PLACEHOLDER_RE = re.compile(r"\[(?:fill|todo|tbd)\b[^\]]*\]", re.IGNORECASE)
 _VERIFIED_RE = re.compile(r"\bVERIFIED\b")
 _UNVERIFIED_RE = re.compile(r"\bUNVERIFIED\b")
+_UNVERIFIED_ITEM_LINE_RE = re.compile(
+    r"(?m)^\s*(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*)?UNVERIFIED\b"
+)
 _HEADING_RE = re.compile(r"^##(?!#)\s+(.+?)\s*$")
 _FENCE_OPEN_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 _GOAL_STATUS_RE = re.compile(
@@ -510,6 +527,63 @@ def extract_json_objects(value: Any) -> Iterator[dict[str, Any]]:
             yield from extract_json_objects(parsed)
 
 
+def write_verified_json(output_path: Path, data: dict[str, Any]) -> None:
+    """Write a UTF-8 JSON object to disk and verify round-trip readback equality."""
+    target = Path(output_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    rendered = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    target.write_text(rendered, encoding="utf-8")
+    readback = json.loads(target.read_text(encoding="utf-8"))
+    if readback != data:
+        raise ValueError(f"UTF-8 output readback mismatch for {target}")
+
+
+def load_transcript_full_contents(
+    transcript_path: Path,
+    *,
+    strict: bool = False,
+) -> dict[int, str]:
+    """Load step_index -> content mappings from sibling transcript_full.jsonl."""
+    full_path = Path(transcript_path).parent / "transcript_full.jsonl"
+    if not full_path.is_file():
+        return {}
+    mapping: dict[int, str] = {}
+    with open(full_path, "r", encoding="utf-8") as handle:
+        for lineno, raw_line in enumerate(handle, start=1):
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            try:
+                obj = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                if strict:
+                    raise ValueError(
+                        f"Malformed JSONL in {full_path.name} at line {lineno}: {exc}"
+                    ) from exc
+                continue
+            if not isinstance(obj, dict):
+                if strict:
+                    raise ValueError(
+                        f"Transcript line {lineno} in {full_path.name} must be a JSON object"
+                    )
+                continue
+            idx = obj.get("step_index")
+            content = obj.get("content")
+            if type(idx) is int and idx >= 0 and isinstance(content, str):
+                mapping[idx] = content
+    return mapping
+
+
+def extract_tool_json_objects(content: Any) -> list[dict[str, Any]]:
+    """Extract JSON dict objects from raw tool output, including after 'Command output:'."""
+    if not isinstance(content, str) or not content.strip():
+        return []
+    objs = list(extract_json_objects(content))
+    if not objs and "Command output:" in content:
+        objs = list(extract_json_objects(content.split("Command output:", 1)[1]))
+    return objs
+
+
 def parse_sections(text: str) -> tuple[dict[str, str], list[str]]:
     """Parse level-2 Markdown headings outside fenced code blocks, flagging duplicates."""
     sections: dict[str, str] = {}
@@ -617,10 +691,15 @@ def validate_packet_text(
         errors.append("Unfilled placeholder marker ([FILL], [TODO], or [TBD]) found")
 
     verified_body = sections.get("Verified", "")
-    if verified_body.strip() and not _VERIFIED_RE.search(verified_body):
-        errors.append(
-            "Section 'Verified' must contain explicit 'VERIFIED' marker"
-        )
+    if verified_body.strip():
+        if not _VERIFIED_RE.search(verified_body):
+            errors.append(
+                "Section 'Verified' must contain explicit 'VERIFIED' marker"
+            )
+        if _UNVERIFIED_ITEM_LINE_RE.search(verified_body):
+            errors.append(
+                "Section 'Verified' must not contain 'UNVERIFIED' entries"
+            )
 
     unverified_body = sections.get("Unverified & Open", "")
     if unverified_body.strip() and not _UNVERIFIED_RE.search(unverified_body):
