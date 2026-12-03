@@ -836,21 +836,25 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
 
     chain_snapshot = locked_update_json(c_path, _init_chain)
 
-    _emit(
-        {
-            "command": "prepare",
-            "handoff_id": handoff_id,
-            "chain_id": chain_id,
-            "lifecycle_state": "PREPARED",
-            "backup_packet_path": str(backup_path),
-            "source_id": source_id,
-            "project_id": project_id,
-            "goal_status": args.goal_status,
-            "workspace": ws_info,
-            "usage_snapshot": usage_snap,
-            "chain_state": chain_snapshot,
-        }
-    )
+    prepare_payload: dict[str, Any] = {
+        "command": "prepare",
+        "handoff_id": handoff_id,
+        "chain_id": chain_id,
+        "lifecycle_state": "PREPARED",
+        "backup_packet_path": str(backup_path),
+        "source_id": source_id,
+        "project_id": project_id,
+        "goal_status": args.goal_status,
+        "workspace": ws_info,
+        "usage_snapshot": usage_snap,
+        "chain_state": chain_snapshot,
+    }
+    if ws_info["workspace_kind"] == "projectless directory" and not ws_info["compatible"]:
+        prepare_payload["hint"] = (
+            "Non-git workspace root detected; rerun prepare with --portable-projectless "
+            "(or pass --cwd <git-subdir> if targeting a git repository) before dispatch."
+        )
+    _emit(prepare_payload)
     return 0
 
 
@@ -1137,6 +1141,13 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             workspace_roots=ws_info["workspace_roots"],
             lifecycle_state="HANDOFF_NEEDS_COMPATIBLE_WORKSPACE",
         )
+        incompat_msg = (
+            f"Workspace {ws_info['cwd']} ({ws_info['workspace_kind']}) is not compatible "
+            f"with declared workspace_roots={ws_info['workspace_roots']}. "
+            "Provide a compatible workspace or copy the inline packet manually."
+        )
+        if ws_info["workspace_kind"] == "projectless directory" and not portable:
+            incompat_msg += " Pass --portable-projectless if portable non-git handoff is intended."
         _emit(
             {
                 "command": "dispatch",
@@ -1146,11 +1157,7 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
                 "lifecycle_state": "HANDOFF_NEEDS_COMPATIBLE_WORKSPACE",
                 "workspace": ws_info,
                 "packet": packet_text,
-                "message": (
-                    f"Workspace {ws_info['cwd']} ({ws_info['workspace_kind']}) is not compatible "
-                    f"with declared workspace_roots={ws_info['workspace_roots']}. "
-                    "Provide a compatible workspace or copy the inline packet manually."
-                ),
+                "message": incompat_msg,
             }
         )
         return 1
@@ -1161,6 +1168,19 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
     standing_pref = bool(args.standing_preference) and not provisional_mode
     title = _normalize_handoff_title(args.title, sections)
     backup_path = state.get("backup_packet_path") or str(packet_path.resolve())
+
+    dest_model: str | None = args.model.strip() if args.model and args.model.strip() else None
+    if dest_model is None:
+        usage_snap = state.get("usage_snapshot")
+        if isinstance(usage_snap, dict):
+            snap_model = usage_snap.get("model")
+            if isinstance(snap_model, str) and snap_model.strip():
+                dest_model = snap_model.strip()
+    if dest_model is None and source_id:
+        src_session = read_json_safe(session_state_path(data_dir, source_id), default={})
+        sess_model = src_session.get("model")
+        if isinstance(sess_model, str) and sess_model.strip():
+            dest_model = sess_model.strip()
 
     prompt_text = _build_destination_prompt(
         handoff_id=handoff_id,
@@ -1181,7 +1201,7 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             project_id=project_id,
             environment_id=args.environment_id,
             tags=["context-handoff", f"chain:{chain_id}"],
-            model=args.model.strip() if args.model and args.model.strip() else None,
+            model=dest_model,
         )
     except PermissionDeniedError as exc:
         _mark_handoff_fields(
@@ -1234,6 +1254,7 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         project_id=project_id,
         destination_id=dest_id,
         destination_title=title,
+        destination_model=dest_model,
         destination_location="local",
         destination_host_id=client.address or "local",
         source_host_id=client.address or "local",
@@ -1336,6 +1357,7 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         "chain_id": chain_id,
         "source_id": source_id,
         "destination_id": dest_id,
+        "destination_model": dest_model,
         "title": title,
         "link": f"[{title}](conversation://{dest_id})",
         "visibility_verified": vis["visibility_verified"],

@@ -27,6 +27,7 @@ from handoff_core import (  # noqa: E402
 from handoff_evidence import (  # noqa: E402
     COMPACTION_DROP_RATIO,
     COMPACTION_MIN_PREV_TOKENS,
+    is_explicit_compaction_step,
 )
 
 SCHEMA_VERSION = 1
@@ -53,6 +54,7 @@ def _default_state(now_iso: str) -> dict[str, Any]:
         "last_context_tokens": None,
         "peak_context_tokens": None,
         "compactions": 0,
+        "pending_explicit_compaction": False,
         "last_level": 0,
         "turns_since_notice": 0,
         "last_user_input_hash": "",
@@ -93,6 +95,7 @@ def _normalize_state(raw: Any, now_iso: str) -> tuple[dict[str, Any], bool]:
         "last_context_tokens": _non_neg_int(raw.get("last_context_tokens")),
         "peak_context_tokens": _non_neg_int(raw.get("peak_context_tokens")),
         "compactions": _non_neg_int(raw.get("compactions")) or 0,
+        "pending_explicit_compaction": raw.get("pending_explicit_compaction") is True,
         "last_level": last_level,
         "turns_since_notice": _non_neg_int(raw.get("turns_since_notice")) or 0,
         "last_user_input_hash": last_hash,
@@ -147,6 +150,7 @@ def _tail_transcript(transcript_path: Path, state: dict[str, Any]) -> None:
                 byte_offset = 0
                 state["byte_offset"] = 0
                 state["last_step_index"] = None
+                state["pending_explicit_compaction"] = False
             if file_size == byte_offset:
                 return
             handle.seek(byte_offset)
@@ -188,8 +192,9 @@ def _tail_transcript(transcript_path: Path, state: dict[str, Any]) -> None:
 
         step_type = step.get("type")
         upper_type = step_type.strip().upper() if isinstance(step_type, str) else ""
-        if "COMPACT" in upper_type or "SUMMARIZ" in upper_type:
+        if is_explicit_compaction_step(step):
             state["compactions"] += 1
+            state["pending_explicit_compaction"] = True
 
         if upper_type != "PLANNER_RESPONSE":
             continue
@@ -205,7 +210,9 @@ def _tail_transcript(transcript_path: Path, state: dict[str, Any]) -> None:
 
         ctx_tokens = inp + cached
         prev_tokens = state["last_context_tokens"]
-        if (
+        if state.get("pending_explicit_compaction"):
+            state["pending_explicit_compaction"] = False
+        elif (
             prev_tokens is not None
             and prev_tokens >= COMPACTION_MIN_PREV_TOKENS
             and ctx_tokens <= int(prev_tokens * COMPACTION_DROP_RATIO)

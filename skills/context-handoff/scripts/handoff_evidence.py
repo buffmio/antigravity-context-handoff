@@ -45,6 +45,25 @@ SAFE_RECEIPT_KEYS: tuple[str, ...] = (
 COMPACTION_MIN_PREV_TOKENS = 50_000
 COMPACTION_DROP_RATIO = 0.65
 SAVINGS_STATUS = "unproven: no equivalent accepted-work control"
+_FAILED_STEP_STATUSES = frozenset({"CANCELLED", "CANCELED", "FAILED", "ERROR"})
+
+
+def is_explicit_compaction_step(step: dict[str, Any]) -> bool:
+    """Return True if a transcript step represents a completed explicit compaction/checkpoint."""
+    step_type = step.get("type")
+    if not isinstance(step_type, str):
+        return False
+    upper_type = step_type.strip().upper()
+    if not (
+        upper_type == "CHECKPOINT"
+        or "COMPACT" in upper_type
+        or "SUMMARIZ" in upper_type
+    ):
+        return False
+    status = step.get("status")
+    if isinstance(status, str) and status.strip().upper() in _FAILED_STEP_STATUSES:
+        return False
+    return True
 
 _TRACKED_CMD_RE = re.compile(
     r"(?:handoff_cli\.py|handoff_evidence\.py|ConversationService)\b"
@@ -169,6 +188,7 @@ class AntigravityTranscriptLedger:
         self.latest_context_tokens: int | None = None
         self.peak_context_tokens: int | None = None
         self.compactions: int = 0
+        self.pending_explicit_compaction: bool = False
         self.tool_calls: int = 0
         self.model: str | None = None
 
@@ -192,8 +212,9 @@ class AntigravityTranscriptLedger:
 
         self.steps_observed += 1
 
-        if "COMPACT" in upper_type or "SUMMARIZ" in upper_type:
+        if is_explicit_compaction_step(step):
             self.compactions += 1
+            self.pending_explicit_compaction = True
 
         if upper_type != "PLANNER_RESPONSE":
             return
@@ -234,7 +255,10 @@ class AntigravityTranscriptLedger:
 
         if uncached is not None and cached is not None:
             context_tokens = uncached + cached
-            if (
+            if self.pending_explicit_compaction:
+                # Explicit CHECKPOINT/COMPACT step already recorded this compaction.
+                self.pending_explicit_compaction = False
+            elif (
                 self.latest_context_tokens is not None
                 and self.latest_context_tokens >= COMPACTION_MIN_PREV_TOKENS
                 and context_tokens <= int(self.latest_context_tokens * COMPACTION_DROP_RATIO)
