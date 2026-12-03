@@ -60,6 +60,7 @@ MODEL_CONTEXT_WINDOWS: tuple[tuple[str, int], ...] = (
 DEFAULT_L1_RATIO = 0.70
 DEFAULT_L2_RATIO = 0.80
 DEFAULT_BURST_L2_RATIO = 0.85
+DEFAULT_QUALITY_CHECK_TOKENS = 200_000
 
 _TOKEN_BUDGET_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)\s*([kKmM%]?)$")
 
@@ -400,6 +401,21 @@ def resolve_monitoring_thresholds(data_dir: Path | None = None) -> dict[str, flo
         "l2_ratio": l2,
         "burst_l2_ratio": burst,
     }
+
+
+def resolve_quality_check_tokens(data_dir: Path | None = None) -> int | None:
+    """Return absolute-token one-shot quality-check threshold (None disables)."""
+    if data_dir is None:
+        return DEFAULT_QUALITY_CHECK_TOKENS
+    cfg = read_json_safe(Path(data_dir) / "config.json", default={})
+    if not isinstance(cfg, dict) or "quality_check_tokens" not in cfg:
+        return DEFAULT_QUALITY_CHECK_TOKENS
+    raw = cfg.get("quality_check_tokens")
+    if raw is None or (type(raw) is int and raw == 0):
+        return None
+    if type(raw) is int and raw > 0:
+        return raw
+    return DEFAULT_QUALITY_CHECK_TOKENS
 
 
 def resolve_context_window(

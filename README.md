@@ -27,7 +27,7 @@ Long coding sessions degrade as context windows fill up or undergo repeated comp
 
 ## Highlights
 
-- **Passive Context Health Monitoring** — Lightweight `SessionStart` and `PreInvocation` hooks track real window occupancy, single-step token spikes, and lossy compactions from `transcript.jsonl`, failing open with zero idle token overhead and zero prose or path leakage.
+- **Passive Context Health & Quality Monitoring** — Lightweight `SessionStart` and `PreInvocation` hooks track real window occupancy, absolute context volume (200K one-shot quality check), single-step spikes, and lossy compactions from `transcript.jsonl`, paired with a compact `rules/AGENTS.md` guard for phase-transition and attention-drift self-checks—failing open with minimal overhead and zero prose or path leakage.
 - **Validated 9-Section Handoff Packet** — Auto-hydrates workspace/git fingerprints and structured evidence, enforces strict `VERIFIED` vs. `UNVERIFIED` separation, preserves reply language independently from locale/time zone, scans for 10 secret patterns, and caps packets at 12,000 characters.
 - **Two-Sided Verified Handshake** — Creates an unpinned `Handoff: <goal>` conversation inheriting the source model, verifies visibility, performs a bounded (`≤ 60s`) zero-token wait while the new conversation checks workspace/HEAD/diff parity (or portable directory compatibility), and persists every step atomically.
 - **Recoverable Source Archival** — Archives the source conversation (`archived: true`) only after all 5 safety gates pass. Never deletes conversations, and keeps a recovery fallback if archival is skipped or fails.
@@ -71,11 +71,12 @@ While you work, the bundled hooks silently monitor real context occupancy, recen
 
 | Level | Trigger | Behavior |
 | :--- | :--- | :--- |
+| **Quality Check** | Context reaches `≥ 200,000` tokens (while below L1) | Emits once on large windows so the agent silently checks for stale noise, phase transitions, or attention drift; stays silent if context is still clean, or runs `assess` and suggests a handoff if degraded. |
 | **L1** | Context occupancy `≥ 70%` | Emits once upon crossing the threshold, asking the agent to note current usage at the end of its reply and offer a lossless handoff at the next safe boundary. |
 | **L2 (High Pressure)** | Occupancy `≥ 80%`, **or** burst projection `used + recent_max_delta ≥ 85%` | Injects an urgent alert asking the agent to warn you prominently in your language and recommend an immediate lossless handoff before compaction; re-alerts every 3 new user turns or immediately on each additional `≥ 5%` jump. |
 | **L2 (Post-Compaction)** | `compactions ≥ 1` (while occupancy `< 80%`) | Injects an urgent alert asking the agent to warn you, re-verify on-disk state, and mark unverified history as `UNVERIFIED`; re-alerts immediately on each new compaction, otherwise every 8 new user turns. |
 
-Every alert reports the active window source and trigger reason, and stale session state is automatically pruned after 30 days.
+In addition, a compact rule (`rules/AGENTS.md`) lets the agent proactively run `assess` even before 200K tokens if it genuinely observes attention drift or finishes a noisy exploration phase, while staying silent on routine turns. Every alert reports the active window source and trigger reason, and stale session state is automatically pruned after 30 days.
 
 ### 2. Triggering a Handoff or Usage Report
 
@@ -103,6 +104,7 @@ To add a custom model window or tune the `70% / 80% / 85%` thresholds, create `~
   "context_windows": {
     "my-custom-model": 256000
   },
+  "quality_check_tokens": 200000,
   "l1_ratio": 0.70,
   "l2_ratio": 0.80,
   "burst_l2_ratio": 0.85
@@ -112,6 +114,7 @@ To add a custom model window or tune the `70% / 80% / 85%` thresholds, create `~
 | Field | Purpose | Notes |
 | :--- | :--- | :--- |
 | `context_windows` | Map of model name to window size (positive integer tokens) | Matches exact name or case-insensitive prefix (longest prefix wins) |
+| `quality_check_tokens` | One-shot absolute-token quality check (default `200000`) | Set to `null` or `0` to disable; skipped automatically if L1 triggers first |
 | `l1_ratio` | L1 advisory threshold (default `0.70`) | Must satisfy `0 < l1_ratio < l2_ratio <= burst_l2_ratio <= 1.0` |
 | `l2_ratio` | L2 high-pressure alert threshold (default `0.80`) | Invalid values safely fall back to defaults |
 | `burst_l2_ratio` | L2 burst-headroom threshold (default `0.85`) | Triggers early when `used + recent_max_delta` reaches this ratio |
@@ -174,6 +177,8 @@ antigravity-context-handoff/
 │   └── logo.svg                        # 128x128 transparent vector plugin icon
 ├── hooks/
 │   └── context_health.py               # Fail-open incremental transcript telemetry hook
+├── rules/
+│   └── AGENTS.md                       # Compact quality/attention-drift self-check guard
 └── skills/context-handoff/
     ├── SKILL.md                        # Concise 8-stage orchestration protocol
     └── scripts/

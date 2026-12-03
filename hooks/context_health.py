@@ -24,6 +24,7 @@ from handoff_core import (  # noqa: E402
     resolve_context_window,
     resolve_monitoring_thresholds,
     resolve_plugin_data_dir,
+    resolve_quality_check_tokens,
     session_state_path,
     sha256_text,
     utc_now_iso,
@@ -67,6 +68,7 @@ def _default_state(now_iso: str) -> dict[str, Any]:
         "recent_deltas": [],
         "recent_max_delta": 0,
         "last_level": 0,
+        "quality_check_emitted": False,
         "turns_since_notice": 0,
         "last_user_input_hash": "",
         "model": None,
@@ -145,6 +147,7 @@ def _normalize_state(raw: Any, now_iso: str) -> tuple[dict[str, Any], bool]:
         "recent_deltas": recent_deltas,
         "recent_max_delta": recent_max_delta,
         "last_level": last_level,
+        "quality_check_emitted": raw.get("quality_check_emitted") is True,
         "turns_since_notice": _non_neg_int(raw.get("turns_since_notice")) or 0,
         "last_user_input_hash": last_hash,
         "model": model,
@@ -373,6 +376,35 @@ def _build_notification(level: int, reason: str | None, state: dict[str, Any]) -
     return {"injectSteps": [{"systemMessage": {"systemMessage": sys_text}}]}
 
 
+def _build_quality_check_notification(state: dict[str, Any], qc_tokens: int) -> dict[str, Any]:
+    tokens = state["last_context_tokens"]
+    window = state["context_window"]
+    ratio = state["context_ratio"]
+    window_source = state.get("window_source") or "unknown"
+
+    tokens_str = str(tokens) if tokens is not None else "unknown"
+    window_str = str(window) if window is not None else "unknown"
+    ratio_str = f"{ratio * 100:.1f}%" if ratio is not None else "unknown"
+
+    guidance = (
+        "Long context quality self-check (one-shot). "
+        "ACTION: Silently assess whether stale exploration noise, phase transition, or attention drift "
+        "(repeating failed attempts, forgetting constraints, conflating VERIFIED/UNVERIFIED, or needlessly re-reading files) "
+        "is present. If context is still clean, stay silent and answer normally. "
+        "Otherwise run handoff_cli.py assess --from-state --degradation-signals <n> and add one concise sentence "
+        "offering a clean context-handoff."
+    )
+    sys_text = (
+        f"CONTEXT HANDOFF QUALITY CHECK "
+        f"(reason=quality_check_tokens, threshold={qc_tokens}, window_source={window_source}): "
+        f"context_tokens={tokens_str}, context_window={window_str}, ratio={ratio_str}. {guidance}"
+    )
+    if len(sys_text) > MAX_SYSTEM_MESSAGE_CHARS:
+        sys_text = sys_text[: MAX_SYSTEM_MESSAGE_CHARS - 3] + "..."
+
+    return {"injectSteps": [{"systemMessage": {"systemMessage": sys_text}}]}
+
+
 def _refresh_window_and_ratio(state: dict[str, Any], data_dir: Path) -> float | None:
     """Update state's context_window, window_source, and context_ratio."""
     ctx_window, window_source = resolve_context_window(state["model"], data_dir=data_dir)
@@ -445,14 +477,18 @@ def _handle_pre_invocation(payload: dict[str, Any], conv_id: str) -> dict[str, A
         level, reason = _compute_level_and_reason(state, thresholds)
         prev_level = state["last_level"]
         should_notify = False
+        should_quality_check = False
+        qc_threshold: int | None = None
 
         if level > prev_level:
             # Upward transition: notify once for L1, or immediately for L2.
             should_notify = True
             state["last_level"] = level
+            state["quality_check_emitted"] = True
             state["turns_since_notice"] = 0
         elif level >= 2:
             state["last_level"] = 2
+            state["quality_check_emitted"] = True
             ratio = state["context_ratio"]
             last_notified_ratio = state["last_notified_ratio"]
             high_pressure_l2 = reason in {"ratio_l2", "burst_headroom_l2"} or (
@@ -481,9 +517,21 @@ def _handle_pre_invocation(payload: dict[str, Any], conv_id: str) -> dict[str, A
         elif level == 1:
             # L1 notifies once on crossing and stays silent thereafter.
             state["last_level"] = 1
+            state["quality_check_emitted"] = True
         else:
             state["last_level"] = 0
             state["turns_since_notice"] = 0
+            if not state["quality_check_emitted"]:
+                qc_threshold = resolve_quality_check_tokens(data_dir)
+                cur_tokens = state["last_context_tokens"]
+                if (
+                    qc_threshold is not None
+                    and cur_tokens is not None
+                    and cur_tokens >= qc_threshold
+                ):
+                    should_quality_check = True
+                    state["quality_check_emitted"] = True
+                    reason = "quality_check_tokens"
 
         state["last_trigger_reason"] = reason
         if should_notify and level >= 2:
@@ -496,6 +544,8 @@ def _handle_pre_invocation(payload: dict[str, Any], conv_id: str) -> dict[str, A
 
         if should_notify:
             response_holder[0] = _build_notification(level, reason, state)
+        elif should_quality_check and qc_threshold is not None:
+            response_holder[0] = _build_quality_check_notification(state, qc_threshold)
         else:
             response_holder[0] = {}
         return state
