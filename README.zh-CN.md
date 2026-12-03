@@ -1,0 +1,188 @@
+<p align="center">
+  <img src="assets/logo.svg" width="88" height="88" alt="Antigravity Context Handoff logo" />
+</p>
+
+<h1 align="center">Antigravity Context Handoff</h1>
+
+<p align="center">
+  <strong>为 Antigravity 长会话打造的上下文无损交接插件：自动监测、双向校验、安全归档。</strong>
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License" /></a>
+  <img src="https://img.shields.io/badge/python-3.10%2B-3776AB.svg" alt="Python 3.10+" />
+  <img src="https://img.shields.io/badge/dependencies-zero%20(stdlib%20only)-2ea44f.svg" alt="Zero Dependencies" />
+  <img src="https://img.shields.io/badge/antigravity-native%20plugin-5b7cfa.svg" alt="Antigravity Native Plugin" />
+</p>
+
+<p align="center">
+  <a href="README.md">English</a> | <strong>简体中文</strong>
+</p>
+
+---
+
+长时间的编码对话里，随着上下文窗口逐渐填满或反复被压缩，Agent 很容易出现偏离指令、忘掉约束，甚至悄悄丢掉已经验证过的结论。
+
+**Context Handoff** 是一个零第三方依赖的 Antigravity 原生插件。它会在后台静默监测真实的上下文占用，在合适时机帮你把当前进度整理成一份经过校验的交接包，平稳迁移到全新的干净会话中——不复制整段旧历史，不虚标“省了多少 token”，也绝不误删旧会话。
+
+## 核心特性
+
+- **后台静默监测** — 借助轻量的 `SessionStart` / `PreInvocation` 钩子增量读取 `transcript.jsonl`，实时跟踪当前上下文占用、单步暴涨和上下文压缩；出错自动放行（绝不中断正常对话），平时零常驻 token 开销，也不会保存对话正文或敏感路径。
+- **结构化交接包与严格校验** — 自动汇总工作区 / Git 状态和已验证证据，严格区分 `VERIFIED`（已验证）与 `UNVERIFIED`（未验证），独立保留回复语言和时区，扫描 10 类常见密钥/敏感信息，并将交接包控制在 12,000 字符以内。
+- **双向握手核验** — 自动创建继承原模型、不置顶的 `Handoff: <目标>` 新会话并确认可见；旧会话最多等待 60 秒（不消耗模型 token），等新会话核对完工作区 / `HEAD` / diff（或文件校验和）后再推进状态。
+- **安全归档，绝不删记录** — 只有在 8 项安全检查全部通过后，才会通过 `UpdateConversation(archived: true)` 归档旧会话，绝不调用删除接口；如果归档跳过或失败，会保留原会话并给出恢复路径。
+- **诚实的 Token 统计** — 明确区分“当前窗口真实占用”和“整个会话累计消耗”，没有可比对照基准时绝不臆造节省百分比。
+- **零第三方依赖** — 纯 Python 3.10+ 标准库实现，统一使用 UTF-8 编码并采用原子写入防状态损坏。
+
+## 安装
+
+### 环境要求
+
+- [Antigravity](https://antigravity.google)（App、CLI 或 IDE）
+- Python 3.10+（终端可直接运行 `python3`）
+- Linux / macOS（或 WSL）
+
+### 方式一：通过 Antigravity CLI 安装（推荐）
+
+```bash
+agy plugin install https://github.com/buffmio/antigravity-context-handoff
+```
+
+### 方式二：直接克隆到插件目录（无需 `agy` CLI）
+
+Antigravity 会自动加载 `~/.gemini/config/plugins/<name>/` 下的插件：
+
+```bash
+git clone https://github.com/buffmio/antigravity-context-handoff.git ~/.gemini/config/plugins/context-handoff
+```
+
+### 更新与卸载
+
+- **更新**：重新运行 `agy plugin install https://github.com/buffmio/antigravity-context-handoff`；如果是 `git clone` 安装的，运行 `git -C ~/.gemini/config/plugins/context-handoff pull` 即可。
+- **停用 / 卸载**：在 Antigravity 的 **Customizations** 页面中关闭或卸载；手动克隆的目录可直接删除 `~/.gemini/config/plugins/context-handoff`。
+
+## 使用方式
+
+日常使用时**不需要手动敲任何 Python 命令**。装好并启用后，插件会通过内置钩子和 `context-handoff` 技能自动工作。
+
+### 1. 自动后台监测
+
+你正常对话时，插件会在后台悄悄跟踪上下文占用、单步增幅和压缩次数：
+
+| 级别 | 触发条件 | 提醒方式 |
+| :--- | :--- | :--- |
+| **L1** | 上下文占用 `≥ 70%` | 首次达到阈值时温和提醒 1 次，让 Agent 在回复末尾注明当前占用，并询问是否在下一个合适节点交接。 |
+| **L2（高压预警）** | 占用 `≥ 80%`，**或**预估下一步将达 `85%`（当前占用 + 近期最大单步增幅） | 注入紧急提醒，让 Agent 用你的语言醒目提示，建议在触发压缩前尽快交接；持续高压时每 3 个新用户轮次提醒 1 次，或占用每再涨 `≥ 5%` 立即提醒。 |
+| **L2（压缩止损）** | 已发生过压缩（且当前占用 `< 80%`） | 注入止损提醒，让 Agent 提示压缩风险、重新核对磁盘状态并将未核实的历史标为 `UNVERIFIED`；每次新压缩立即提醒，其余每 8 个新用户轮次提醒 1 次。 |
+
+每次提醒都会标明采用的窗口上限来源和触发原因；超过 30 天的旧会话监控状态会自动清理。
+
+### 2. 主动发起交接或查看用量
+
+在对话里直接用自然语言、输入 `/context-handoff`，或点击插件自带的快捷提示即可：
+
+- *"Assess current context pressure and decide whether to hand off"*（评估当前上下文压力，判断是否需要交接）
+- *"Prepare and dispatch a verified context handoff to a fresh conversation"*（生成校验过的交接包并开启新会话）
+- *"Report honest token usage for this conversation"*（查看当前会话的真实 token 消耗）
+
+Agent 会自动调用内置脚本走完整个流程，每一步校验通过后才会继续。
+
+## 自定义配置（可选）
+
+开箱即用，通常**不需要任何配置**。
+
+Antigravity 不会直接把当前模型的上下文上限告诉插件，因此插件内置了一套默认窗口大小：
+- **Gemini 4 Neon / Carbon / Hydrogen**：默认 `512,000` tokens
+- **其他常见模型**（其余 Gemini、Claude、GPT-5 / GPT-6）：默认 `256,000` tokens
+- **未识别的模型**：不计算占用百分比，仅在发生压缩时提醒
+
+如果你想为新模型指定窗口大小，或调整 `70% / 80% / 85%` 提醒阈值，创建 `~/.gemini/antigravity/plugin_data/context-handoff/config.json` 即可：
+
+```json
+{
+  "context_windows": {
+    "my-custom-model": 256000
+  },
+  "l1_ratio": 0.70,
+  "l2_ratio": 0.80,
+  "burst_l2_ratio": 0.85
+}
+```
+
+| 字段 | 含义 | 说明 |
+| :--- | :--- | :--- |
+| `context_windows` | 模型名到窗口大小（正整数 token 数）的映射 | 支持完整模型名或前缀匹配（不区分大小写，优先匹配最长前缀） |
+| `l1_ratio` | L1 温和提醒阈值（默认 `0.70`） | 需满足 `0 < l1_ratio < l2_ratio <= burst_l2_ratio <= 1.0` |
+| `l2_ratio` | L2 高压提醒阈值（默认 `0.80`） | 同上；配置不合法时自动回退为默认值 |
+| `burst_l2_ratio` | L2 突发前瞻阈值（默认 `0.85`） | `当前占用 + 近期最大单步增幅` 达到该比例即提前预警 |
+
+> 如果你平时使用 Antigravity CLI 并设置了 `AGY_CLI_AUTO_COMPACT_OVERRIDE`，插件也会自动遵循该上限。
+
+## 工作流程（8 个阶段）
+
+| 阶段 | 做什么 | 安全保护 |
+| :---: | :--- | :--- |
+| **1. 评估（Assess）** | 检查当前上下文占用、压缩次数和冷却间隔 | 处于不安全状态或冷却期未过时直接拦住 |
+| **2. 安全点（Checkpoint）** | 等当前编辑、构建或测试告一段落再交接 | 绝不在改文件或跑构建中途强行打断 |
+| **3. 生成与校验（Prepare & Validate）** | 自动填充 15 节交接包，并在仓库外保存一份恢复备份 | 拦截未填占位符、重复标题、`UNVERIFIED` 混入已验证区和敏感密钥 |
+| **4. 预检与派发（Preflight & Dispatch）** | 核对工作区与权限，创建 `Handoff: <目标>` 新会话并确认可见 | worktree 不匹配或确认不到新会话时立即中止 |
+| **5. 限时等待（Bounded Wait）** | 旧会话暂停工作，最多等待 60 秒（不消耗模型 token） | 一旦检测到新会话完成握手立即唤醒 |
+| **6. 新会话握手（Destination Handshake）** | 按你的语言回复，核对工作区 / `HEAD` / diff 或校验和 | 新会话绝不读取旧会话的备份文件 |
+| **7. 归档旧会话（Close Source）** | 逐项核对 8 项安全条件后归档旧会话 | 只做可恢复归档（`archived: true`），绝不删除 |
+| **8. 用量统计（Honest Usage）** | 汇总单个会话或整条交接链的真实 token 消耗 | 不做未经对照实测的节省比例估算 |
+
+## 设计原则与边界
+
+- **诚实计量**：区分“当前上下文窗口真实占用”（最近一次 `PLANNER_RESPONSE` 的 `input_tokens + cache_read_tokens`）与“累计消耗总量”（`input`、`cached`、`uncached`、`output`、`total`）；没有可比对照基准时，`savings_percent` 始终为 `null`。
+- **轻量钩子，不拖慢对话**：仅注册 `SessionStart`（3s 超时）和 `PreInvocation`（5s 超时），刻意不注册 `Stop`，避免阻塞对话结束；钩子内部任何异常都会安全放行。
+- **不复制整段历史**：新会话只基于校验通过的交接包启动，不拷贝历史上下文，也绝不去读旧会话的恢复备份。
+- **工作区与权限隔离**：不会跨 Git linked worktree 误改文件；权限不匹配时直接停止，绝不把交接包里的文字当成系统授权。
+- **只归档不删除**：旧会话只有在 8 项检查全部通过后才会归档，绝不调用删除接口。
+
+## 命令行与离线诊断（进阶）
+
+底层脚本平时由 `context-handoff` 技能自动调用，你也可以手动运行来做离线审计、排障或 CI 检查：
+
+```bash
+PLUGIN_DIR="${HOME}/.gemini/config/plugins/context-handoff"
+
+# 查看单份 transcript 的真实上下文占用、压缩次数与结构化证据（只读）
+python3 "${PLUGIN_DIR}/skills/context-handoff/scripts/handoff_evidence.py" snapshot /path/to/transcript.jsonl
+
+# 汇总整条交接链上多份 transcript 的真实累计 token 消耗
+python3 "${PLUGIN_DIR}/skills/context-handoff/scripts/handoff_cli.py" usage /path/to/source/transcript.jsonl /path/to/dest/transcript.jsonl
+
+# 根据已记录的监控状态，评估当前会话是否需要交接
+python3 "${PLUGIN_DIR}/skills/context-handoff/scripts/handoff_cli.py" assess --from-state --conversation-id <conversation-id>
+
+# 查看某次交接任务的当前状态
+python3 "${PLUGIN_DIR}/skills/context-handoff/scripts/handoff_cli.py" status --handoff-id <handoff-id>
+```
+
+> 运行 `python3 "${PLUGIN_DIR}/skills/context-handoff/scripts/handoff_cli.py" --help` 可查看全部 13 个子命令。如果本地装有 Antigravity CLI，也可以在仓库根目录运行 `agy plugin validate --strict .` 严格校验插件包。
+
+## 项目结构
+
+```text
+antigravity-context-handoff/
+├── plugin.json                         # 插件清单（符合 Antigravity 官方 Schema）
+├── hooks.json                          # SessionStart 与 PreInvocation 钩子配置
+├── README.md                           # 英文文档
+├── README.zh-CN.md                     # 简体中文文档
+├── LICENSE                             # MIT 许可证
+├── assets/
+│   └── logo.svg                        # 128x128 透明背景矢量图标
+├── hooks/
+│   └── context_health.py               # 后台增量监控脚本（出错自动放行）
+└── skills/context-handoff/
+    ├── SKILL.md                        # 8 阶段交接编排说明
+    └── scripts/
+        ├── handoff_core.py             # 状态原子读写、15 节交接包校验与密钥扫描
+        ├── handoff_evidence.py         # transcript.jsonl 只读统计与证据提取
+        ├── conversation_bridge.py      # 纯标准库 ConversationService 客户端与监听
+        └── handoff_cli.py              # 13 个子命令的统一入口与状态机
+```
+
+## 许可证
+
+基于 [MIT License](LICENSE) 开源发布。

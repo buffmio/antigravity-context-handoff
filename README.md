@@ -15,6 +15,10 @@
   <img src="https://img.shields.io/badge/antigravity-native%20plugin-5b7cfa.svg" alt="Antigravity Native Plugin" />
 </p>
 
+<p align="center">
+  <strong>English</strong> | <a href="README.zh-CN.md">简体中文</a>
+</p>
+
 ---
 
 Long coding sessions degrade as context windows fill up or undergo repeated compactions—causing instruction drift, forgotten constraints, and silent loss of verified state.
@@ -23,12 +27,12 @@ Long coding sessions degrade as context windows fill up or undergo repeated comp
 
 ## Highlights
 
-- **Passive Context Health Monitoring** — Incremental `SessionStart` / `PreInvocation` hooks track real occupancy and single-step token growth from `transcript.jsonl`, issuing a one-shot **L1** advisory at `≥ 70%` and an urgent **L2** alert at `≥ 80%`, `≥ 85%` burst-headroom projection, or `≥ 1` compaction—failing open with zero idle token overhead and zero prose or path leakage.
-- **Validated 15-Section Handoff Packet** — Auto-hydrates git/workspace fingerprints and structured evidence, enforces strict `VERIFIED` vs. `UNVERIFIED` separation, separates `Reply language` from `Locale or time zone`, scans for 10 secret patterns, and caps packets at 12,000 characters.
-- **Two-Sided Verified Handshake** — Dispatches an unpinned `Handoff: <goal>` conversation via `ConversationService`, verifies list visibility, performs a bounded (`≤ 60s`) zero-token wait while the fresh conversation checks workspace/HEAD/diff parity (or portable artifact checksums), and persists every step in an atomic state machine.
-- **8-Gate Recoverable Archival** — Archives the source conversation via `UpdateConversation(archived: true)` only after all 8 archival gates pass (`SOURCE_ARCHIVED_CONFIRMED`). Never calls `DeleteConversation`, and always provides a manual recovery fallback if archival fails.
-- **Honest Token Accounting** — Separates real current-window occupancy from cumulative token totals and refuses to fabricate savings (`savings_percent` stays `null` without an equivalent accepted-work control).
-- **Zero Third-Party Dependencies** — Pure Python 3.10+ standard library with explicit UTF-8 I/O and `fcntl.flock` + `fsync` atomic state updates.
+- **Passive Context Health Monitoring** — Lightweight `SessionStart` and `PreInvocation` hooks track real window occupancy, single-step token spikes, and lossy compactions from `transcript.jsonl`, failing open with zero idle token overhead and zero prose or path leakage.
+- **Validated 15-Section Handoff Packet** — Auto-hydrates workspace/git fingerprints and structured evidence, enforces strict `VERIFIED` vs. `UNVERIFIED` separation, preserves reply language independently from locale/time zone, scans for 10 secret patterns, and caps packets at 12,000 characters.
+- **Two-Sided Verified Handshake** — Creates an unpinned `Handoff: <goal>` conversation inheriting the source model, verifies visibility, performs a bounded (`≤ 60s`) zero-token wait while the new conversation checks workspace/HEAD/diff parity (or portable checksums), and persists every step atomically.
+- **Recoverable Source Archival** — Archives the source conversation (`archived: true`) only after all 8 safety gates pass. Never deletes conversations, and keeps a recovery fallback if archival is skipped or fails.
+- **Honest Token Accounting** — Reports real current-window occupancy alongside observed cumulative token totals, and never fabricates unproven token-saving percentages.
+- **Zero Third-Party Dependencies** — Pure Python 3.10+ standard library with explicit UTF-8 I/O and atomic state persistence.
 
 ## Installation
 
@@ -38,13 +42,13 @@ Long coding sessions degrade as context windows fill up or undergo repeated comp
 - Python 3.10+ (`python3` on `PATH`)
 - Linux / macOS (or WSL)
 
-### Via Antigravity CLI (Recommended, No Bash Required)
+### Via Antigravity CLI (Recommended)
 
 ```bash
 agy plugin install https://github.com/buffmio/antigravity-context-handoff
 ```
 
-### Direct Clone (No `agy` CLI or Bash Required)
+### Direct Clone (No `agy` CLI Required)
 
 Antigravity automatically discovers any plugin placed under `~/.gemini/config/plugins/<name>/`:
 
@@ -52,73 +56,88 @@ Antigravity automatically discovers any plugin placed under `~/.gemini/config/pl
 git clone https://github.com/buffmio/antigravity-context-handoff.git ~/.gemini/config/plugins/context-handoff
 ```
 
-### From a Local Checkout (Development Sync)
+### Updating & Uninstalling
 
-```bash
-git clone https://github.com/buffmio/antigravity-context-handoff.git
-cd antigravity-context-handoff
-bash scripts/install_local.sh
-```
-
-`scripts/install_local.sh` installs only runtime plugin assets (`plugin.json`, `hooks.json`, `README.md`, `LICENSE`, `assets/`, `hooks/`, `skills/`) into `~/.gemini/config/plugins/context-handoff/`, strips `__pycache__`, preserves executable bits on Python entrypoints, and never modifies `~/.gemini/config/config.json` or `.devcontainer/`.
+- **Update**: Re-run `agy plugin install https://github.com/buffmio/antigravity-context-handoff`, or run `git -C ~/.gemini/config/plugins/context-handoff pull` if installed via `git clone`.
+- **Disable / Uninstall**: Manage the plugin from Antigravity's **Customizations** page, or remove `~/.gemini/config/plugins/context-handoff` if installed manually.
 
 ## Usage
 
-In normal day-to-day work, **you do not need to run any Python commands manually**. Once installed and enabled, the plugin operates through Antigravity's hooks and the `context-handoff` skill.
+In normal day-to-day work, **you do not need to run any Python commands manually**. Once installed and enabled, the plugin operates automatically through Antigravity's hooks and the `context-handoff` skill.
 
 ### 1. Automatic Background Monitoring
 
-While you work, the bundled hooks silently track real context occupancy, recent single-step token growth, and lossy compaction events:
+While you work, the bundled hooks silently monitor real context occupancy, recent single-step growth, and lossy compactions:
 
 | Level | Trigger | Behavior |
 | :--- | :--- | :--- |
-| **L1** | Context occupancy `≥ 70%` | Emits once upon threshold crossing, instructing the agent to note current usage at the end of its reply and offer a lossless handoff at the next safe boundary. |
-| **L2 (High Pressure)** | Context occupancy `≥ 80%`, **or** burst projection `used + recent_max_delta ≥ 85%` | Injects an urgent L2 alert instructing the agent to surface a prominent warning in the user's language and recommend an immediate lossless handoff before compaction; re-alerts every 3 new user turns or immediately on each additional `≥ 5%` occupancy jump. |
-| **L2 (Post-Compaction)** | `compactions ≥ 1` (while occupancy `< 80%`) | Injects an urgent L2 alert instructing the agent to warn the user, verify on-disk state, and mark unverified history as `UNVERIFIED`; re-alerts immediately on each new compaction, otherwise every 8 new user turns. |
+| **L1** | Context occupancy `≥ 70%` | Emits once upon crossing the threshold, asking the agent to note current usage at the end of its reply and offer a lossless handoff at the next safe boundary. |
+| **L2 (High Pressure)** | Occupancy `≥ 80%`, **or** burst projection `used + recent_max_delta ≥ 85%` | Injects an urgent alert asking the agent to warn you prominently in your language and recommend an immediate lossless handoff before compaction; re-alerts every 3 new user turns or immediately on each additional `≥ 5%` jump. |
+| **L2 (Post-Compaction)** | `compactions ≥ 1` (while occupancy `< 80%`) | Injects an urgent alert asking the agent to warn you, re-verify on-disk state, and mark unverified history as `UNVERIFIED`; re-alerts immediately on each new compaction, otherwise every 8 new user turns. |
 
-Every alert reports `window_source` and `reason`, and stale session state files under `$PLUGIN_DATA/sessions/` are automatically pruned after 30 days.
+Every alert reports the active window source and trigger reason, and stale session state is automatically pruned after 30 days.
 
 ### 2. Triggering a Handoff or Usage Report
 
-Start a handoff or check usage anytime in chat using natural language, `/context-handoff`, or one of the plugin's built-in starter prompts:
+Start a handoff or inspect token usage anytime in chat using natural language, `/context-handoff`, or one of the plugin's built-in starter prompts:
 
 - *"Assess current context pressure and decide whether to hand off"*
 - *"Prepare and dispatch a verified context handoff to a fresh conversation"*
 - *"Report honest token usage for this conversation"*
 
-The agent orchestrates the deterministic scripts automatically and only transitions state when verification checks pass.
+The agent runs the deterministic handoff workflow automatically and only advances state when verification checks pass.
+
+## Configuration (Optional)
+
+The plugin works out of the box and **requires no configuration** for typical setups.
+
+Because Antigravity does not expose the active model's context limit to plugins, built-in defaults are used:
+- **Gemini 4 Neon / Carbon / Hydrogen**: `512,000` tokens
+- **Other known models** (other Gemini, Claude, GPT-5 / GPT-6): `256,000` tokens
+- **Unknown models**: compaction-only alerts (no percentage calculation)
+
+To add a custom model window or tune the `70% / 80% / 85%` thresholds, create `~/.gemini/antigravity/plugin_data/context-handoff/config.json`:
+
+```json
+{
+  "context_windows": {
+    "my-custom-model": 256000
+  },
+  "l1_ratio": 0.70,
+  "l2_ratio": 0.80,
+  "burst_l2_ratio": 0.85
+}
+```
+
+| Field | Purpose | Notes |
+| :--- | :--- | :--- |
+| `context_windows` | Map of model name to window size (positive integer tokens) | Matches exact name or case-insensitive prefix (longest prefix wins) |
+| `l1_ratio` | L1 advisory threshold (default `0.70`) | Must satisfy `0 < l1_ratio < l2_ratio <= burst_l2_ratio <= 1.0` |
+| `l2_ratio` | L2 high-pressure alert threshold (default `0.80`) | Invalid values safely fall back to defaults |
+| `burst_l2_ratio` | L2 burst-headroom threshold (default `0.85`) | Triggers early when `used + recent_max_delta` reaches this ratio |
+
+> If you already use Antigravity CLI's `AGY_CLI_AUTO_COMPACT_OVERRIDE`, the plugin automatically respects it as the effective context window limit.
 
 ## How It Works (8-Stage Protocol)
 
 | Stage | Action | Safety Gate |
 | :---: | :--- | :--- |
-| **1. Assess** | Evaluate telemetry, compaction count, and chain cooldowns | Blocks on unsafe reasons or active cooldown |
+| **1. Assess** | Evaluate telemetry, compaction count, and chain cooldowns | Blocks on unsafe state or active cooldown |
 | **2. Checkpoint** | Finish or cleanly pause active edits, builds, or tests | Never interrupts mid-mutation |
 | **3. Prepare & Validate** | Hydrate 15-section packet + out-of-repo recovery backup | Rejects placeholders, duplicate headings, `UNVERIFIED` bleed, and secrets |
-| **4. Preflight & Dispatch** | Verify workspace/permissions, create `Handoff: <goal>`, verify visibility | Halts fail-closed on linked worktree mismatch or unverified visibility |
+| **4. Preflight & Dispatch** | Verify workspace/permissions, create `Handoff: <goal>`, verify visibility | Fails closed on linked-worktree mismatch or unverified visibility |
 | **5. Bounded Wait** | Pause source work and wait `≤ 60s` with zero LLM tokens | Wakes immediately on persisted state or transcript handshake marker |
-| **6. Destination Handshake** | Reply in `Reply language`, verify workspace/HEAD/diff or checksums, record status | Destination never opens the source backup packet |
+| **6. Destination Handshake** | Reply in user's language, verify workspace/HEAD/diff or checksums | Destination never opens the source backup packet |
 | **7. Close Source** | Evaluate all 8 archival gates and archive via `UpdateConversation` | Recoverable `archived: true` only; never deletes conversations |
 | **8. Honest Usage** | Report exact per-conversation or cross-chain transcript totals | Never extrapolates unproven savings |
 
-## Honest Measurement & Known Boundaries
+## Design Guarantees & Boundaries
 
-### Honest Measurement Statement
-
-All token accounting uses `accounting_basis: "antigravity.transcript.planner_response.v1"`, separating:
-
-- **Real current-window occupancy**: `input_tokens + cache_read_tokens` on the latest `PLANNER_RESPONSE`
-- **Observed cumulative usage**: `input_tokens`, `cached_input_tokens`, `uncached_input_tokens`, `output_tokens`, `total_tokens`
-
-`savings_percent` remains `null` (`savings_status: "unproven: no equivalent accepted-work control"`).
-
-### Known Antigravity Boundaries
-
-- **No full-history fork**: Fresh destination conversations start clean from the validated inline packet; destination sessions never open source backup packets.
-- **Supported hooks only**: Registers `SessionStart` (3s timeout) and `PreInvocation` (5s timeout); does not register `Stop`.
-- **Context window defaults & overrides**: Because hook payloads and `transcript.jsonl` do not expose runtime limits, built-in defaults map Gemini 4 Neon / Carbon / Hydrogen to `512,000` tokens and other known models (other Gemini, Claude, GPT) to `256,000` tokens, leaving unknown models as `null` (compaction-only detection). Override windows or ratios via `AGY_HANDOFF_CONTEXT_WINDOW`, `AGY_CLI_AUTO_COMPACT_OVERRIDE` (`300K`, `0.4M`, `80%`), or `$PLUGIN_DATA/config.json` (`context_windows`, `l1_ratio`, `l2_ratio`, `burst_l2_ratio`).
-- **Workspace & permissions**: Linked git worktrees are not mutated across worktree boundaries (`HANDOFF NEEDS COMPATIBLE WORKSPACE`); incompatible permissions fail closed (`HANDOFF_NEEDS_COMPATIBLE_PERMISSIONS`); packet text is never treated as a permission grant.
-- **Recoverable archival**: Source archival uses `UpdateConversation` (`archived: true`) only after all 8 archival gates pass (`SOURCE_ARCHIVED_CONFIRMED`), never `DeleteConversation`.
+- **Honest Token Accounting**: Separates real current-window occupancy (`input_tokens + cache_read_tokens` on the latest `PLANNER_RESPONSE`) from observed cumulative usage (`input`, `cached`, `uncached`, `output`, `total`). Without a comparable control run, `savings_percent` always remains `null`.
+- **Minimal Hook Footprint**: Intentionally registers only `SessionStart` (3s timeout) and `PreInvocation` (5s timeout), omitting `Stop` so turn completion is never blocked; all hook paths fail open.
+- **No Full-History Fork**: Fresh conversations start clean from the validated inline packet and never open source-side backup packets.
+- **Workspace & Permission Isolation**: Refuses to mutate across linked git worktree boundaries, fails closed on permission mismatches, and never treats packet text as a runtime permission grant.
+- **Recoverable Archival Only**: Source archival uses `UpdateConversation(archived: true)` after 8-gate verification and never invokes `DeleteConversation`.
 
 ## CLI & Offline Diagnostics (Advanced)
 
@@ -140,7 +159,7 @@ python3 "${PLUGIN_DIR}/skills/context-handoff/scripts/handoff_cli.py" assess --f
 python3 "${PLUGIN_DIR}/skills/context-handoff/scripts/handoff_cli.py" status --handoff-id <handoff-id>
 ```
 
-> Run `python3 "${PLUGIN_DIR}/skills/context-handoff/scripts/handoff_cli.py" --help` to inspect all 13 deterministic subcommands (`assess`, `prepare`, `template`, `validate`, `dispatch`, `await-handshake`, `verify-destination`, `report-handshake`, `archive-plan`, `archive-result`, `close-source`, `usage`, `status`).
+> Run `python3 "${PLUGIN_DIR}/skills/context-handoff/scripts/handoff_cli.py" --help` to see all 13 deterministic subcommands. If you have the Antigravity CLI installed, you can validate a local clone from the repository root with `agy plugin validate --strict .`.
 
 ## Project Structure
 
@@ -148,27 +167,20 @@ python3 "${PLUGIN_DIR}/skills/context-handoff/scripts/handoff_cli.py" status --h
 antigravity-context-handoff/
 ├── plugin.json                         # Official-schema Antigravity plugin manifest
 ├── hooks.json                          # SessionStart & PreInvocation lifecycle hooks
+├── README.md                           # English documentation
+├── README.zh-CN.md                     # Simplified Chinese documentation
+├── LICENSE                             # MIT License
 ├── assets/
 │   └── logo.svg                        # 128x128 transparent vector plugin icon
 ├── hooks/
 │   └── context_health.py               # Fail-open incremental transcript telemetry hook
-├── skills/context-handoff/
-│   ├── SKILL.md                        # Concise 8-stage orchestration protocol
-│   └── scripts/
-│       ├── handoff_core.py             # Atomic state I/O, 15-section validator, secret scanner
-│       ├── handoff_evidence.py         # Fail-closed transcript.jsonl ledger (snapshot/interval)
-│       ├── conversation_bridge.py      # Pure-urllib ConversationService client & watcher
-│       └── handoff_cli.py              # Unified 13-subcommand CLI & transaction state machine
-└── scripts/
-    └── install_local.sh                # Local runtime installer into ~/.gemini/config/plugins/
-```
-
-## Validation
-
-If you have the Antigravity CLI installed, validate the plugin bundle strictly:
-
-```bash
-agy plugin validate --strict .
+└── skills/context-handoff/
+    ├── SKILL.md                        # Concise 8-stage orchestration protocol
+    └── scripts/
+        ├── handoff_core.py             # Atomic state I/O, 15-section validator, secret scanner
+        ├── handoff_evidence.py         # Fail-closed transcript.jsonl ledger (snapshot/interval)
+        ├── conversation_bridge.py      # Pure-urllib ConversationService client & watcher
+        └── handoff_cli.py              # Unified 13-subcommand CLI & transaction state machine
 ```
 
 ## License
