@@ -339,38 +339,25 @@ def _build_notification(level: int, reason: str | None, state: dict[str, Any]) -
     if level >= 2 and reason == "compaction_loss":
         guidance = (
             "Lossy compaction already occurred; earlier raw details may be lost. "
-            "ACTION: Finish only the minimal safe step, verify on-disk state, mark any "
-            "unverified recollections as UNVERIFIED, run context-handoff "
-            "(handoff_cli.py assess --from-state), and ask the user whether to hand off now."
-        )
-        user_md = (
-            f"Lossy compaction detected (L2: {compactions} compaction(s), {ratio_str} window) "
-            "— verify on-disk state and consider handing off to a fresh conversation."
+            "ACTION: Surface a concise, prominent warning to the user in their reply language "
+            "with current usage/compactions, finish only the minimal safe step, verify on-disk "
+            "state, mark unverified recollections as UNVERIFIED, run context-handoff "
+            "(handoff_cli.py assess --from-state), and ask whether to hand off now."
         )
     elif level >= 2:
         guidance = (
             "Approaching lossy compaction cliff. "
-            "ACTION: Finish only the minimal safe step, run context-handoff "
-            "(handoff_cli.py assess --from-state), and ask the user whether to hand off now "
-            "before compaction occurs (or proceed if standing authorization exists)."
+            "ACTION: Surface a concise, prominent warning to the user in their reply language "
+            "with current usage/growth, finish only the minimal safe step, run context-handoff "
+            "(handoff_cli.py assess --from-state), and ask whether to hand off now before "
+            "compaction occurs (or proceed if standing authorization exists)."
         )
-        if reason == "burst_headroom_l2":
-            user_md = (
-                f"Rapid context growth approaching compaction limit (L2: {ratio_str} window, "
-                f"recent +{recent_max_delta} tokens/step) — consider a lossless handoff now."
-            )
-        else:
-            user_md = (
-                f"Context window nearing compaction limit (L2: {ratio_str} window) "
-                "— consider a lossless handoff to a fresh conversation now."
-            )
     else:
         guidance = (
             "Approaching pre-compaction handoff zone. "
             "ACTION: Answer the user normally, then add one concise sentence at the end noting "
             "current context usage and offering a lossless context-handoff at the next safe boundary."
         )
-        user_md = ""
 
     sys_text = (
         f"CONTEXT HANDOFF HEALTH CHECK [L{level}] "
@@ -382,10 +369,8 @@ def _build_notification(level: int, reason: str | None, state: dict[str, Any]) -
     if len(sys_text) > MAX_SYSTEM_MESSAGE_CHARS:
         sys_text = sys_text[: MAX_SYSTEM_MESSAGE_CHARS - 3] + "..."
 
-    msg_obj: dict[str, Any] = {"systemMessage": sys_text}
-    if level >= 2:
-        msg_obj["metadata"] = {"user_markdown": user_md}
-    return {"injectSteps": [{"systemMessage": msg_obj}]}
+    # Emit plain systemMessage without nested `metadata` to avoid silent drop by Antigravity hook parser.
+    return {"injectSteps": [{"systemMessage": {"systemMessage": sys_text}}]}
 
 
 def _refresh_window_and_ratio(state: dict[str, Any], data_dir: Path) -> float | None:

@@ -23,7 +23,7 @@ Long coding sessions degrade as context windows fill up or undergo repeated comp
 
 ## Highlights
 
-- **Passive Context Health Monitoring** — Incremental `SessionStart` / `PreInvocation` hooks track real occupancy and single-step token growth from `transcript.jsonl`, issuing a one-shot **L1** advisory at `≥ 70%` and a user-visible **L2** card at `≥ 80%`, `≥ 85%` burst-headroom projection, or `≥ 1` compaction—failing open with zero idle token overhead and zero prose or path leakage.
+- **Passive Context Health Monitoring** — Incremental `SessionStart` / `PreInvocation` hooks track real occupancy and single-step token growth from `transcript.jsonl`, issuing a one-shot **L1** advisory at `≥ 70%` and an urgent **L2** alert at `≥ 80%`, `≥ 85%` burst-headroom projection, or `≥ 1` compaction—failing open with zero idle token overhead and zero prose or path leakage.
 - **Validated 15-Section Handoff Packet** — Auto-hydrates git/workspace fingerprints and structured evidence, enforces strict `VERIFIED` vs. `UNVERIFIED` separation, separates `Reply language` from `Locale or time zone`, scans for 10 secret patterns, and caps packets at 12,000 characters.
 - **Two-Sided Verified Handshake** — Dispatches an unpinned `Handoff: <goal>` conversation via `ConversationService`, verifies list visibility, performs a bounded (`≤ 60s`) zero-token wait while the fresh conversation checks workspace/HEAD/diff parity (or portable artifact checksums), and persists every step in an atomic state machine.
 - **8-Gate Recoverable Archival** — Archives the source conversation via `UpdateConversation(archived: true)` only after all 8 archival gates pass (`SOURCE_ARCHIVED_CONFIRMED`). Never calls `DeleteConversation`, and always provides a manual recovery fallback if archival fails.
@@ -64,8 +64,8 @@ While you work, the bundled hooks silently track real context occupancy, recent 
 | Level | Trigger | Behavior |
 | :--- | :--- | :--- |
 | **L1** | Context occupancy `≥ 70%` | Emits once upon threshold crossing, instructing the agent to note current usage at the end of its reply and offer a lossless handoff at the next safe boundary. |
-| **L2 (High Pressure)** | Context occupancy `≥ 80%`, **or** burst projection `used + recent_max_delta ≥ 85%` | Surfaces a user-visible markdown card recommending an immediate lossless handoff before compaction; re-alerts every 3 new user turns or immediately on each additional `≥ 5%` occupancy jump. |
-| **L2 (Post-Compaction)** | `compactions ≥ 1` (while occupancy `< 80%`) | Surfaces a user-visible markdown card recommending verification of on-disk state and `UNVERIFIED` marking; re-alerts immediately on each new compaction, otherwise every 8 new user turns. |
+| **L2 (High Pressure)** | Context occupancy `≥ 80%`, **or** burst projection `used + recent_max_delta ≥ 85%` | Injects an urgent L2 alert instructing the agent to surface a prominent warning in the user's language and recommend an immediate lossless handoff before compaction; re-alerts every 3 new user turns or immediately on each additional `≥ 5%` occupancy jump. |
+| **L2 (Post-Compaction)** | `compactions ≥ 1` (while occupancy `< 80%`) | Injects an urgent L2 alert instructing the agent to warn the user, verify on-disk state, and mark unverified history as `UNVERIFIED`; re-alerts immediately on each new compaction, otherwise every 8 new user turns. |
 
 Every alert reports `window_source` and `reason`, and stale session state files under `$PLUGIN_DATA/sessions/` are automatically pruned after 30 days.
 
