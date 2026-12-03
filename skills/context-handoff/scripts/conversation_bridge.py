@@ -542,15 +542,6 @@ def _extract_persisted_handshake(state: dict[str, Any]) -> tuple[str, str] | Non
     return None
 
 
-def _resolve_lifecycle_for_handshake(
-    status: str,
-    state: dict[str, Any],
-) -> str:
-    if state.get("provisional_mode") is True and status == "verified":
-        return "HANDOFF_PROVISIONAL_VERIFIED"
-    return _STATUS_TO_LIFECYCLE[status]
-
-
 def _record_handshake_outcome(
     state_path: Path,
     *,
@@ -561,14 +552,12 @@ def _record_handshake_outcome(
 
     def _updater(current: dict[str, Any]) -> dict[str, Any]:
         updated = dict(current)
-        lifecycle_state = _resolve_lifecycle_for_handshake(status, updated)
+        lifecycle_state = _STATUS_TO_LIFECYCLE[status]
         updated["handshake_status"] = status
         updated["handshake_source"] = source
         updated["handshake_observed_at"] = now
         updated["lifecycle_state"] = lifecycle_state
-        updated["destination_verified"] = (
-            status == "verified" and updated.get("provisional_mode") is not True
-        )
+        updated["destination_verified"] = status == "verified"
         updated["destination_regression"] = status == "regression"
         return updated
 
@@ -702,122 +691,5 @@ def await_handshake(
         "lifecycle_state": current_state.get("lifecycle_state", "VISIBILITY_VERIFIED"),
         "verified": False,
         "source": "timeout",
-        "elapsed_sec": round(time.monotonic() - start, 3),
-    }
-
-
-def _is_state_archive_confirmed(state: dict[str, Any]) -> bool:
-    return (
-        state.get("lifecycle_state") == "SOURCE_ARCHIVED_CONFIRMED"
-        or state.get("source_archived_confirmed") is True
-        or state.get("source_closure_status") == "archived"
-    )
-
-
-def wait_for_source_archive(
-    client: ConversationClient | None,
-    *,
-    handoff_id: str,
-    source_id: str,
-    data_dir: Path,
-    timeout_sec: float = 60.0,
-    poll_interval: float = 2.0,
-) -> dict[str, Any]:
-    """Wait until both handoff state and GetConversation confirm source archival."""
-    clean_source_id = _validate_conversation_id(source_id)
-    state_path = handoff_state_path(data_dir, handoff_id)
-    bounded_timeout = min(max(float(timeout_sec), 0.0), MAX_WAIT_SECONDS)
-    rpc_interval = max(float(poll_interval), 0.05)
-
-    start = time.monotonic()
-    if client is None:
-        def _mark_unconfirmed_no_client(current: dict[str, Any]) -> dict[str, Any]:
-            updated = dict(current)
-            updated["lifecycle_state"] = "HANDOFF_VERIFIED_WITH_SOURCE_STILL_ACTIVE"
-            updated["source_archived_confirmed"] = False
-            return updated
-
-        locked_update_json(state_path, _mark_unconfirmed_no_client)
-        return {
-            "handoff_id": handoff_id,
-            "source_id": clean_source_id,
-            "proceed": False,
-            "source_archived_confirmed": False,
-            "lifecycle_state": "HANDOFF_VERIFIED_WITH_SOURCE_STILL_ACTIVE",
-            "state_confirmed": _is_state_archive_confirmed(
-                read_json_safe(state_path, default={})
-            ),
-            "api_confirmed": False,
-            "elapsed_sec": round(time.monotonic() - start, 3),
-        }
-
-    deadline = start + bounded_timeout
-    last_rpc_check = -float("inf")
-    prev_state_confirmed = False
-    state_confirmed = False
-    api_confirmed = False
-
-    while True:
-        state = read_json_safe(state_path, default={})
-        state_confirmed = _is_state_archive_confirmed(state)
-        state_just_confirmed = state_confirmed and not prev_state_confirmed
-        prev_state_confirmed = state_confirmed
-
-        now = time.monotonic()
-        if (now - last_rpc_check) >= rpc_interval or (
-            state_just_confirmed and not api_confirmed
-        ):
-            last_rpc_check = now
-            try:
-                conv = client.get_conversation(clean_source_id)
-            except PermissionDeniedError:
-                raise
-            except ConversationServiceError:
-                api_confirmed = False
-            else:
-                annotations = conv.get("annotations")
-                api_confirmed = (
-                    isinstance(annotations, dict) and annotations.get("archived") is True
-                )
-
-        if state_confirmed and api_confirmed:
-            def _confirm_archive(current: dict[str, Any]) -> dict[str, Any]:
-                updated = dict(current)
-                updated["lifecycle_state"] = "SOURCE_ARCHIVED_CONFIRMED"
-                updated["source_archived_confirmed"] = True
-                updated["source_closure_status"] = "archived"
-                updated["source_archive_verified_at"] = utc_now_iso()
-                return updated
-
-            locked_update_json(state_path, _confirm_archive)
-            return {
-                "handoff_id": handoff_id,
-                "source_id": clean_source_id,
-                "proceed": True,
-                "source_archived_confirmed": True,
-                "lifecycle_state": "SOURCE_ARCHIVED_CONFIRMED",
-                "elapsed_sec": round(time.monotonic() - start, 3),
-            }
-
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        time.sleep(min(_LOCAL_CHECK_SLICE_SECONDS, rpc_interval, remaining))
-
-    def _mark_still_active(current: dict[str, Any]) -> dict[str, Any]:
-        updated = dict(current)
-        updated["lifecycle_state"] = "HANDOFF_VERIFIED_WITH_SOURCE_STILL_ACTIVE"
-        updated["source_archived_confirmed"] = False
-        return updated
-
-    locked_update_json(state_path, _mark_still_active)
-    return {
-        "handoff_id": handoff_id,
-        "source_id": clean_source_id,
-        "proceed": False,
-        "source_archived_confirmed": False,
-        "lifecycle_state": "HANDOFF_VERIFIED_WITH_SOURCE_STILL_ACTIVE",
-        "state_confirmed": state_confirmed,
-        "api_confirmed": api_confirmed,
         "elapsed_sec": round(time.monotonic() - start, 3),
     }

@@ -28,9 +28,9 @@ Long coding sessions degrade as context windows fill up or undergo repeated comp
 ## Highlights
 
 - **Passive Context Health Monitoring** — Lightweight `SessionStart` and `PreInvocation` hooks track real window occupancy, single-step token spikes, and lossy compactions from `transcript.jsonl`, failing open with zero idle token overhead and zero prose or path leakage.
-- **Validated 15-Section Handoff Packet** — Auto-hydrates workspace/git fingerprints and structured evidence, enforces strict `VERIFIED` vs. `UNVERIFIED` separation, preserves reply language independently from locale/time zone, scans for 10 secret patterns, and caps packets at 12,000 characters.
-- **Two-Sided Verified Handshake** — Creates an unpinned `Handoff: <goal>` conversation inheriting the source model, verifies visibility, performs a bounded (`≤ 60s`) zero-token wait while the new conversation checks workspace/HEAD/diff parity (or portable checksums), and persists every step atomically.
-- **Recoverable Source Archival** — Archives the source conversation (`archived: true`) only after all 8 safety gates pass. Never deletes conversations, and keeps a recovery fallback if archival is skipped or fails.
+- **Validated 9-Section Handoff Packet** — Auto-hydrates workspace/git fingerprints and structured evidence, enforces strict `VERIFIED` vs. `UNVERIFIED` separation, preserves reply language independently from locale/time zone, scans for 10 secret patterns, and caps packets at 12,000 characters.
+- **Two-Sided Verified Handshake** — Creates an unpinned `Handoff: <goal>` conversation inheriting the source model, verifies visibility, performs a bounded (`≤ 60s`) zero-token wait while the new conversation checks workspace/HEAD/diff parity (or portable directory compatibility), and persists every step atomically.
+- **Recoverable Source Archival** — Archives the source conversation (`archived: true`) only after all 5 safety gates pass. Never deletes conversations, and keeps a recovery fallback if archival is skipped or fails.
 - **Honest Token Accounting** — Reports real current-window occupancy alongside observed cumulative token totals, and never fabricates unproven token-saving percentages.
 - **Zero Third-Party Dependencies** — Pure Python 3.10+ standard library with explicit UTF-8 I/O and atomic state persistence.
 
@@ -122,13 +122,13 @@ To add a custom model window or tune the `70% / 80% / 85%` thresholds, create `~
 
 | Stage | Action | Safety Gate |
 | :---: | :--- | :--- |
-| **1. Assess** | Evaluate telemetry, compaction count, and chain cooldowns | Blocks on unsafe state or active cooldown |
+| **1. Assess** | Evaluate hook telemetry, compaction count, and degradation signals | Blocks on unsafe state or missing authorization |
 | **2. Checkpoint** | Finish or cleanly pause active edits, builds, or tests | Never interrupts mid-mutation |
-| **3. Prepare & Validate** | Hydrate 15-section packet + out-of-repo recovery backup | Rejects placeholders, duplicate headings, `UNVERIFIED` bleed, and secrets |
+| **3. Prepare & Validate** | Hydrate 9-section packet + out-of-repo recovery backup | Rejects placeholders, duplicate headings, `UNVERIFIED` bleed, and secrets |
 | **4. Preflight & Dispatch** | Verify workspace/permissions, create `Handoff: <goal>`, verify visibility | Fails closed on linked-worktree mismatch or unverified visibility |
 | **5. Bounded Wait** | Pause source work and wait `≤ 60s` with zero LLM tokens | Wakes immediately on persisted state or transcript handshake marker |
-| **6. Destination Handshake** | Reply in user's language, verify workspace/HEAD/diff or checksums | Destination never opens the source backup packet |
-| **7. Close Source** | Evaluate all 8 archival gates and archive via `UpdateConversation` | Recoverable `archived: true` only; never deletes conversations |
+| **6. Destination Handshake** | Reply in user's language, verify workspace/HEAD/diff or portable compatibility | Destination never opens the source backup packet |
+| **7. Close Source** | Evaluate all 5 safety gates and archive via `UpdateConversation` | Recoverable `archived: true` only; never deletes conversations |
 | **8. Honest Usage** | Report exact per-conversation or cross-chain transcript totals | Never extrapolates unproven savings |
 
 ## Design Guarantees & Boundaries
@@ -137,7 +137,7 @@ To add a custom model window or tune the `70% / 80% / 85%` thresholds, create `~
 - **Minimal Hook Footprint**: Intentionally registers only `SessionStart` (3s timeout) and `PreInvocation` (5s timeout), omitting `Stop` so turn completion is never blocked; all hook paths fail open.
 - **No Full-History Fork**: Fresh conversations start clean from the validated inline packet and never open source-side backup packets.
 - **Workspace & Permission Isolation**: Refuses to mutate across linked git worktree boundaries, fails closed on permission mismatches, and never treats packet text as a runtime permission grant.
-- **Recoverable Archival Only**: Source archival uses `UpdateConversation(archived: true)` after 8-gate verification and never invokes `DeleteConversation`.
+- **Recoverable Archival Only**: Source archival uses `UpdateConversation(archived: true)` after 5-gate verification and never invokes `DeleteConversation`.
 
 ## CLI & Offline Diagnostics (Advanced)
 
@@ -159,7 +159,7 @@ python3 "${PLUGIN_DIR}/skills/context-handoff/scripts/handoff_cli.py" assess --f
 python3 "${PLUGIN_DIR}/skills/context-handoff/scripts/handoff_cli.py" status --handoff-id <handoff-id>
 ```
 
-> Run `python3 "${PLUGIN_DIR}/skills/context-handoff/scripts/handoff_cli.py" --help` to see all 13 deterministic subcommands. If you have the Antigravity CLI installed, you can validate a local clone from the repository root with `agy plugin validate --strict .`.
+> Run `python3 "${PLUGIN_DIR}/skills/context-handoff/scripts/handoff_cli.py" --help` to see all 10 deterministic subcommands. If you have the Antigravity CLI installed, you can validate a local clone from the repository root with `agy plugin validate --strict .`.
 
 ## Project Structure
 
@@ -177,10 +177,10 @@ antigravity-context-handoff/
 └── skills/context-handoff/
     ├── SKILL.md                        # Concise 8-stage orchestration protocol
     └── scripts/
-        ├── handoff_core.py             # Atomic state I/O, 15-section validator, secret scanner
-        ├── handoff_evidence.py         # Fail-closed transcript.jsonl ledger (snapshot/interval)
+        ├── handoff_core.py             # Atomic state I/O, 9-section validator, secret scanner
+        ├── handoff_evidence.py         # Fail-closed transcript.jsonl ledger (snapshot/usage)
         ├── conversation_bridge.py      # Pure-urllib ConversationService client & watcher
-        └── handoff_cli.py              # Unified 13-subcommand CLI & transaction state machine
+        └── handoff_cli.py              # Unified 10-subcommand CLI & transaction state machine
 ```
 
 ## License

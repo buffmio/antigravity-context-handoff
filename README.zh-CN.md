@@ -28,9 +28,9 @@
 ## 核心特性
 
 - **后台静默监测** — 借助轻量的 `SessionStart` / `PreInvocation` 钩子增量读取 `transcript.jsonl`，实时跟踪当前上下文占用、单步暴涨和上下文压缩；出错自动放行（绝不中断正常对话），平时零常驻 token 开销，也不会保存对话正文或敏感路径。
-- **结构化交接包与严格校验** — 自动汇总工作区 / Git 状态和已验证证据，严格区分 `VERIFIED`（已验证）与 `UNVERIFIED`（未验证），独立保留回复语言和时区，扫描 10 类常见密钥/敏感信息，并将交接包控制在 12,000 字符以内。
-- **双向握手核验** — 自动创建继承原模型、不置顶的 `Handoff: <目标>` 新会话并确认可见；旧会话最多等待 60 秒（不消耗模型 token），等新会话核对完工作区 / `HEAD` / diff（或文件校验和）后再推进状态。
-- **安全归档，绝不删记录** — 只有在 8 项安全检查全部通过后，才会通过 `UpdateConversation(archived: true)` 归档旧会话，绝不调用删除接口；如果归档跳过或失败，会保留原会话并给出恢复路径。
+- **9 节结构化交接包与严格校验** — 自动汇总工作区 / Git 状态和已验证证据，严格区分 `VERIFIED`（已验证）与 `UNVERIFIED`（未验证），独立保留回复语言和时区，扫描 10 类常见密钥/敏感信息，并将交接包控制在 12,000 字符以内。
+- **双向握手核验** — 自动创建继承原模型、不置顶的 `Handoff: <目标>` 新会话并确认可见；旧会话最多等待 60 秒（不消耗模型 token），等新会话核对完工作区 / `HEAD` / diff（或目录兼容性）后再推进状态。
+- **安全归档，绝不删记录** — 只有在 5 项安全检查全部通过后，才会通过 `UpdateConversation(archived: true)` 归档旧会话，绝不调用删除接口；如果归档跳过或失败，会保留原会话并给出恢复路径。
 - **诚实的 Token 统计** — 明确区分“当前窗口真实占用”和“整个会话累计消耗”，没有可比对照基准时绝不臆造节省百分比。
 - **零第三方依赖** — 纯 Python 3.10+ 标准库实现，统一使用 UTF-8 编码并采用原子写入防状态损坏。
 
@@ -122,13 +122,13 @@ Antigravity 不会直接把当前模型的上下文上限告诉插件，因此�
 
 | 阶段 | 做什么 | 安全保护 |
 | :---: | :--- | :--- |
-| **1. 评估（Assess）** | 检查当前上下文占用、压缩次数和冷却间隔 | 处于不安全状态或冷却期未过时直接拦住 |
+| **1. 评估（Assess）** | 检查当前上下文占用、压缩次数和上下文退化信号 | 处于不安全状态或尚未获得授权时直接拦住 |
 | **2. 安全点（Checkpoint）** | 等当前编辑、构建或测试告一段落再交接 | 绝不在改文件或跑构建中途强行打断 |
-| **3. 生成与校验（Prepare & Validate）** | 自动填充 15 节交接包，并在仓库外保存一份恢复备份 | 拦截未填占位符、重复标题、`UNVERIFIED` 混入已验证区和敏感密钥 |
+| **3. 生成与校验（Prepare & Validate）** | 自动填充 9 节交接包，并在仓库外保存一份恢复备份 | 拦截未填占位符、重复标题、`UNVERIFIED` 混入已验证区和敏感密钥 |
 | **4. 预检与派发（Preflight & Dispatch）** | 核对工作区与权限，创建 `Handoff: <目标>` 新会话并确认可见 | worktree 不匹配或确认不到新会话时立即中止 |
 | **5. 限时等待（Bounded Wait）** | 旧会话暂停工作，最多等待 60 秒（不消耗模型 token） | 一旦检测到新会话完成握手立即唤醒 |
-| **6. 新会话握手（Destination Handshake）** | 按你的语言回复，核对工作区 / `HEAD` / diff 或校验和 | 新会话绝不读取旧会话的备份文件 |
-| **7. 归档旧会话（Close Source）** | 逐项核对 8 项安全条件后归档旧会话 | 只做可恢复归档（`archived: true`），绝不删除 |
+| **6. 新会话握手（Destination Handshake）** | 按你的语言回复，核对工作区 / `HEAD` / diff 或目录兼容性 | 新会话绝不读取旧会话的备份文件 |
+| **7. 归档旧会话（Close Source）** | 逐项核对 5 项安全条件后归档旧会话 | 只做可恢复归档（`archived: true`），绝不删除 |
 | **8. 用量统计（Honest Usage）** | 汇总单个会话或整条交接链的真实 token 消耗 | 不做未经对照实测的节省比例估算 |
 
 ## 设计原则与边界
@@ -137,7 +137,7 @@ Antigravity 不会直接把当前模型的上下文上限告诉插件，因此�
 - **轻量钩子，不拖慢对话**：仅注册 `SessionStart`（3s 超时）和 `PreInvocation`（5s 超时），刻意不注册 `Stop`，避免阻塞对话结束；钩子内部任何异常都会安全放行。
 - **不复制整段历史**：新会话只基于校验通过的交接包启动，不拷贝历史上下文，也绝不去读旧会话的恢复备份。
 - **工作区与权限隔离**：不会跨 Git linked worktree 误改文件；权限不匹配时直接停止，绝不把交接包里的文字当成系统授权。
-- **只归档不删除**：旧会话只有在 8 项检查全部通过后才会归档，绝不调用删除接口。
+- **只归档不删除**：旧会话只有在 5 项安全检查全部通过后才会归档，绝不调用删除接口。
 
 ## 命令行与离线诊断（进阶）
 
@@ -159,7 +159,7 @@ python3 "${PLUGIN_DIR}/skills/context-handoff/scripts/handoff_cli.py" assess --f
 python3 "${PLUGIN_DIR}/skills/context-handoff/scripts/handoff_cli.py" status --handoff-id <handoff-id>
 ```
 
-> 运行 `python3 "${PLUGIN_DIR}/skills/context-handoff/scripts/handoff_cli.py" --help` 可查看全部 13 个子命令。如果本地装有 Antigravity CLI，也可以在仓库根目录运行 `agy plugin validate --strict .` 严格校验插件包。
+> 运行 `python3 "${PLUGIN_DIR}/skills/context-handoff/scripts/handoff_cli.py" --help` 可查看全部 10 个子命令。如果本地装有 Antigravity CLI，也可以在仓库根目录运行 `agy plugin validate --strict .` 严格校验插件包。
 
 ## 项目结构
 
@@ -177,10 +177,10 @@ antigravity-context-handoff/
 └── skills/context-handoff/
     ├── SKILL.md                        # 8 阶段交接编排说明
     └── scripts/
-        ├── handoff_core.py             # 状态原子读写、15 节交接包校验与密钥扫描
-        ├── handoff_evidence.py         # transcript.jsonl 只读统计与证据提取
+        ├── handoff_core.py             # 状态原子读写、9 节交接包校验与密钥扫描
+        ├── handoff_evidence.py         # transcript.jsonl 只读统计与证据提取（snapshot/usage）
         ├── conversation_bridge.py      # 纯标准库 ConversationService 客户端与监听
-        └── handoff_cli.py              # 13 个子命令的统一入口与状态机
+        └── handoff_cli.py              # 10 个子命令的统一入口与状态机
 ```
 
 ## 许可证

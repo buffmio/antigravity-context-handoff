@@ -20,21 +20,15 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
 ACCOUNTING_BASIS = "antigravity.transcript.planner_response.v1"
 
 REQUIRED_SECTIONS: tuple[str, ...] = (
-    "Goal",
-    "Acceptance criteria",
-    "Communication preferences",
-    "Applicable constraints",
-    "Workspace identity",
-    "Source lifecycle",
-    "Goal continuity",
-    "Authorization and permissions",
-    "Handoff accounting",
-    "Completed and verified",
-    "Unverified and open",
-    "Failures and discarded approaches",
-    "Next action",
-    "Destination sentinel",
-    "Recovery",
+    "Goal & Acceptance Criteria",
+    "Communication Preferences",
+    "Constraints",
+    "Workspace",
+    "Verified",
+    "Unverified & Open",
+    "Discarded Approaches",
+    "Next Action & Sentinel",
+    "Handoff State",
 )
 
 GOAL_STATUSES: tuple[str, ...] = (
@@ -116,43 +110,22 @@ SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 REQUIRED_SECTION_FIELDS: dict[str, tuple[str, ...]] = {
-    "Communication preferences": (
+    "Communication Preferences": (
         "Reply language",
         "Locale or time zone",
     ),
-    "Workspace identity": (
+    "Workspace": (
         "Path",
-        "Source workspace kind",
-        "Destination compatibility",
-        "Repository or artifact",
-        "Branch and HEAD, or equivalent identity",
-        "Working-state summary and hash when applicable",
+        "Kind",
+        "Compatibility",
+        "Repo",
+        "Branch & HEAD",
+        "Working state",
     ),
-    "Source lifecycle": (
+    "Handoff State": (
         "Goal status",
-        "Source archival authorization",
-        "Source closure status",
-    ),
-    "Goal continuity": (
-        "Objective",
-        "Goal authorization",
-        "Remaining budget",
-        "Resume policy",
-    ),
-    "Authorization and permissions": (
-        "Authorized scope and evidence",
-        "Pending approvals and exclusions",
-        "Runtime permissions",
-        "Destination permission check",
-    ),
-    "Handoff accounting": (
-        "Chain and prior transfer",
-        "Trigger evidence",
-        "Usage evidence",
-        "Comparable baseline",
-    ),
-    "Recovery": (
-        "Source remains intact",
+        "Source archival",
+        "Trigger & usage",
         "Backup packet",
     ),
 }
@@ -165,67 +138,40 @@ TEMPLATE = """# Context Handoff Packet
 - Source conversation: [FILL: source conversation ID]
 - Source project: [FILL: source project ID]
 
-## Goal
-[FILL: concise goal statement]
+## Goal & Acceptance Criteria
+[FILL: concise goal statement and verifiable acceptance criteria]
 
-## Acceptance criteria
-[FILL: verifiable acceptance criteria]
-
-## Communication preferences
+## Communication Preferences
 - Reply language: [FILL: exact reply language, e.g. English or 中文]
 - Locale or time zone: [FILL: explicit locale or time zone, e.g. UTC]
 
-## Applicable constraints
-[FILL: constraints, invariants, and boundaries]
+## Constraints
+[FILL: constraints, invariants, authorization scope, and boundaries]
 
-## Workspace identity
+## Workspace
 - Path: [FILL: absolute workspace path]
-- Source workspace kind: [FILL: primary git checkout | linked worktree | projectless]
-- Destination compatibility: [FILL: compatible | needs-compatible-workspace | portable-projectless]
-- Repository or artifact: [FILL: repository name or artifact identity]
-- Branch and HEAD, or equivalent identity: [FILL: branch and HEAD commit, or equivalent identity]
-- Working-state summary and hash when applicable: [FILL: clean/dirty summary and diff hash when applicable]
+- Kind: [FILL: primary git checkout | linked worktree | projectless]
+- Compatibility: [FILL: compatible | needs-compatible-workspace | portable-projectless]
+- Repo: [FILL: repository name or artifact identity]
+- Branch & HEAD: [FILL: branch and HEAD commit, or equivalent identity]
+- Working state: [FILL: clean/dirty summary and diff hash when applicable]
 
-## Source lifecycle
-- Goal status: [FILL: active|paused|complete|blocked|none|unknown]
-- Source archival authorization: [FILL: authorized | not-authorized | conditional]
-- Source closure status: [FILL: open | archive-pending | archived]
-
-## Goal continuity
-- Objective: [FILL: goal objective]
-- Goal authorization: [FILL: authorization basis for continuing goal]
-- Remaining budget: [FILL: remaining budget or time/token limits]
-- Resume policy: [FILL: resume policy on handoff]
-
-## Authorization and permissions
-- Authorized scope and evidence: [FILL: authorized scope and evidence]
-- Pending approvals and exclusions: [FILL: pending approvals or exclusions]
-- Runtime permissions: [FILL: runtime permissions summary]
-- Destination permission check: [FILL: destination permission compatibility check]
-
-## Handoff accounting
-- Chain and prior transfer: [FILL: chain ID and prior transfer count/timestamp]
-- Trigger evidence: [FILL: threshold or user request trigger evidence]
-- Usage evidence: [FILL: observed token/compaction usage evidence]
-- Comparable baseline: [FILL: comparable baseline or none]
-
-## Completed and verified
+## Verified
 - [FILL: VERIFIED — items verified with exact checks]
 
-## Unverified and open
+## Unverified & Open
 - [FILL: UNVERIFIED — open or unverified items]
 
-## Failures and discarded approaches
+## Discarded Approaches
 - [FILL: failed or discarded approaches]
 
-## Next action
-- [FILL: concrete immediate next action]
+## Next Action & Sentinel
+- [FILL: concrete immediate next action and destination sentinel checks]
 
-## Destination sentinel
-- [FILL: destination verification sentinel checks]
-
-## Recovery
-- Source remains intact: [FILL: yes, archived only after handshake confirmation]
+## Handoff State
+- Goal status: [FILL: active|paused|complete|blocked|none|unknown]
+- Source archival: [FILL: authorized | not-authorized | conditional; source remains intact until confirmed]
+- Trigger & usage: [FILL: trigger reason and observed token/compaction usage]
 - Backup packet: [FILL: backup packet path (source recovery only; destination must not open)]
 """
 
@@ -296,12 +242,6 @@ def handoff_state_path(data_dir: Path, handoff_id: str) -> Path:
     """Return the persisted transaction state file path for a handoff ID."""
     clean_id = _validate_state_id(handoff_id, "handoff_id")
     return Path(data_dir) / "handoffs" / f"{clean_id}.json"
-
-
-def chain_state_path(data_dir: Path, chain_id: str) -> Path:
-    """Return the chain ledger file path for a chain ID."""
-    clean_id = _validate_state_id(chain_id, "chain_id")
-    return Path(data_dir) / "chains" / f"{clean_id}.json"
 
 
 def read_json_safe(path: Path, default: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -467,12 +407,6 @@ def resolve_context_window(
     data_dir: Path | None = None,
 ) -> tuple[int | None, str]:
     """Resolve (context_window, window_source) without inventing unverified defaults."""
-    env_override = os.environ.get("AGY_HANDOFF_CONTEXT_WINDOW", "").strip()
-    if env_override:
-        parsed_env = _parse_token_budget(env_override, allow_percent=False)
-        if parsed_env is not None:
-            return parsed_env, "env_override"
-
     base_window: int | None = None
     base_source = "unknown"
     if model and isinstance(model, str):
@@ -525,15 +459,6 @@ def resolve_context_window(
             return parsed_compact, "compact_override"
 
     return base_window, base_source
-
-
-def lookup_context_window(
-    model: str | None,
-    data_dir: Path | None = None,
-) -> int | None:
-    """Look up a model's context window size without inventing unverified defaults."""
-    window, _ = resolve_context_window(model, data_dir=data_dir)
-    return window
 
 
 def extract_json_objects(value: Any) -> Iterator[dict[str, Any]]:
@@ -675,22 +600,22 @@ def validate_packet_text(
     if _PLACEHOLDER_RE.search(text):
         errors.append("Unfilled placeholder marker ([FILL], [TODO], or [TBD]) found")
 
-    completed_body = sections.get("Completed and verified", "")
-    if completed_body.strip() and not _VERIFIED_RE.search(completed_body):
+    verified_body = sections.get("Verified", "")
+    if verified_body.strip() and not _VERIFIED_RE.search(verified_body):
         errors.append(
-            "Section 'Completed and verified' must contain explicit 'VERIFIED' marker"
+            "Section 'Verified' must contain explicit 'VERIFIED' marker"
         )
 
-    unverified_body = sections.get("Unverified and open", "")
+    unverified_body = sections.get("Unverified & Open", "")
     if unverified_body.strip() and not _UNVERIFIED_RE.search(unverified_body):
         errors.append(
-            "Section 'Unverified and open' must contain explicit 'UNVERIFIED' marker"
+            "Section 'Unverified & Open' must contain explicit 'UNVERIFIED' marker"
         )
 
     goal_status: str | None = None
-    lifecycle_body = sections.get("Source lifecycle", "")
-    if lifecycle_body.strip():
-        status_match = _GOAL_STATUS_RE.search(lifecycle_body)
+    handoff_state_body = sections.get("Handoff State", "")
+    if handoff_state_body.strip():
+        status_match = _GOAL_STATUS_RE.search(handoff_state_body)
         if status_match:
             candidate = status_match.group(1).strip()
             if candidate in GOAL_STATUSES:

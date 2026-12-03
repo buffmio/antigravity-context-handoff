@@ -469,86 +469,6 @@ def snapshot(
     return result
 
 
-def interval(start: dict[str, Any], end: dict[str, Any]) -> dict[str, Any]:
-    """Compute fail-closed non-negative usage deltas between two cutoff snapshots."""
-    if not isinstance(start, dict) or not isinstance(end, dict):
-        raise ValueError("Both start and end snapshots must be JSON objects")
-
-    start_basis = start.get("accounting_basis")
-    end_basis = end.get("accounting_basis")
-    if not isinstance(start_basis, str) or not start_basis.strip():
-        raise ValueError("start snapshot missing accounting_basis")
-    if start_basis != end_basis:
-        raise ValueError(
-            f"Mismatched accounting_basis: {start_basis!r} != {end_basis!r}"
-        )
-
-    start_conv = start.get("conversation_id")
-    end_conv = end.get("conversation_id")
-    if not isinstance(start_conv, str) or not start_conv.strip():
-        raise ValueError("start snapshot missing conversation_id")
-    if start_conv != end_conv:
-        raise ValueError(
-            f"Mismatched conversation_id: {start_conv!r} != {end_conv!r}"
-        )
-
-    start_cutoff = start.get("cutoff")
-    end_cutoff = end.get("cutoff")
-    if start_cutoff is None or end_cutoff is None:
-        raise ValueError("Both start and end snapshots must include non-null cutoff")
-    if not isinstance(start_cutoff, str) or not isinstance(end_cutoff, str):
-        raise ValueError("Snapshot cutoff values must be ISO-8601 strings")
-
-    start_dt = parse_iso_utc(start_cutoff)
-    end_dt = parse_iso_utc(end_cutoff)
-    if end_dt < start_dt:
-        raise ValueError(
-            f"Reversed interval: end cutoff {end_cutoff} precedes start cutoff {start_cutoff}"
-        )
-
-    start_usage = _validate_usage_dict(start.get("usage"))
-    end_usage = _validate_usage_dict(end.get("usage"))
-
-    delta_usage: dict[str, int | None] = {}
-    for field in USAGE_FIELDS:
-        s_val = start_usage[field]
-        e_val = end_usage[field]
-        if s_val is None or e_val is None:
-            delta_usage[field] = None
-        else:
-            diff = e_val - s_val
-            if diff < 0:
-                raise ValueError(
-                    f"Negative usage delta for {field}: end ({e_val}) < start ({s_val})"
-                )
-            delta_usage[field] = diff
-
-    delta_usage = _validate_usage_dict(delta_usage)
-
-    compactions_start = _validate_non_negative_int(start.get("compactions", 0), "start.compactions")
-    compactions_end = _validate_non_negative_int(end.get("compactions", 0), "end.compactions")
-    if compactions_end < compactions_start:
-        raise ValueError("Negative compactions delta")
-
-    tools_start = _validate_non_negative_int(start.get("tool_calls", 0), "start.tool_calls")
-    tools_end = _validate_non_negative_int(end.get("tool_calls", 0), "end.tool_calls")
-    if tools_end < tools_start:
-        raise ValueError("Negative tool_calls delta")
-
-    return {
-        "conversation_id": start_conv,
-        "accounting_basis": start_basis,
-        "start_cutoff": _format_utc_z(start_dt),
-        "end_cutoff": _format_utc_z(end_dt),
-        "generated_at": utc_now_iso(),
-        "usage": delta_usage,
-        "compactions": compactions_end - compactions_start,
-        "tool_calls": tools_end - tools_start,
-        "savings_percent": None,
-        "savings_status": SAVINGS_STATUS,
-    }
-
-
 def aggregate_usage(paths: list[str | Path]) -> tuple[dict[str, Any], int]:
     """Aggregate usage across distinct transcripts, failing closed on errors or mixed bases."""
     errors: list[dict[str, str]] = []
@@ -675,7 +595,7 @@ def _write_verified_json(output_path: Path, data: dict[str, Any]) -> None:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="handoff_evidence.py",
-        description="Fail-closed Antigravity transcript ledger and evidence snapshot/interval CLI.",
+        description="Fail-closed Antigravity transcript ledger and evidence snapshot CLI.",
     )
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
@@ -700,11 +620,6 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Fail unless a verified handshake receipt is present",
     )
-
-    int_p = sub.add_parser("interval", help="Compute usage delta between two cutoff snapshots.")
-    int_p.add_argument("start", help="Path to start snapshot JSON")
-    int_p.add_argument("end", help="Path to end snapshot JSON")
-    int_p.add_argument("--output", default=None, help="Output JSON file path")
 
     return parser
 
@@ -742,10 +657,6 @@ def main(argv: list[str] | None = None) -> int:
             ):
                 raise ValueError("Required verified handshake receipt not found")
 
-        elif args.subcommand == "interval":
-            start_obj = json.loads(Path(args.start).read_text(encoding="utf-8"))
-            end_obj = json.loads(Path(args.end).read_text(encoding="utf-8"))
-            data = interval(start_obj, end_obj)
         else:
             raise ValueError(f"Unsupported subcommand: {args.subcommand}")
 

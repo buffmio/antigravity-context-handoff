@@ -34,7 +34,7 @@ Generate a hydrated skeleton and exclusive out-of-repo backup:
 ```bash
 python3 skills/context-handoff/scripts/handoff_cli.py prepare --workspace-root <workspace-root> [--portable-projectless] --source-id <id> --transcript <transcript.jsonl> --goal "<goal>" --goal-status <active|paused|complete|blocked|none|unknown> --reply-language "<lang>" --locale "<tz>"
 ```
-Pass `--portable-projectless` when `<workspace-root>` is a non-Git directory (or pass `--cwd <git-subdir>` when targeting a Git subdirectory). Fill all 15 sections without placeholders or secrets (max 12,000 chars), then validate:
+Pass `--portable-projectless` when `<workspace-root>` is a non-Git directory (or pass `--cwd <git-subdir>` when targeting a Git subdirectory). Fill all 9 sections without placeholders or secrets (max 12,000 chars), then validate:
 ```bash
 python3 skills/context-handoff/scripts/handoff_cli.py validate <packet-path>
 ```
@@ -59,26 +59,26 @@ python3 skills/context-handoff/scripts/handoff_cli.py await-handshake --handoff-
 ### 6. Destination Handshake Protocol
 In the fresh destination conversation:
 1. Reply in `Reply language` immediately and never open the source backup packet.
-2. Verify workspace/HEAD/diff or portable artifact checksums plus a minimal sentinel check:
+2. Verify workspace/HEAD/diff or portable directory compatibility plus a minimal sentinel check:
    ```bash
    python3 skills/context-handoff/scripts/handoff_cli.py verify-destination --handoff-id <handoff-id>
    ```
-3. Record handshake status atomically (add `--wait-source-archive` when source archival was authorized, waiting in the same turn before mutating):
+3. Record handshake status atomically:
    ```bash
-   python3 skills/context-handoff/scripts/handoff_cli.py report-handshake --handoff-id <handoff-id> --status <verified|regression|needs-compatible-permissions|goal-unverified> --permissions-verified --goal-continuity-verified
+   python3 skills/context-handoff/scripts/handoff_cli.py report-handshake --handoff-id <handoff-id> --status <verified|regression|needs-compatible-permissions|goal-unverified> [--permissions-verified] [--goal-continuity-verified]
    ```
 4. Include the exact standalone status line matching status: `HANDOFF VERIFIED`, `HANDOFF REGRESSION`, `HANDOFF NEEDS COMPATIBLE PERMISSIONS`, or `HANDOFF GOAL UNVERIFIED`.
 
-### 7. Close Source (8-Gate Archival)
-After destination verification succeeds, evaluate all 8 archival gates and archive via `UpdateConversation(archived=true)` (never `DeleteConversation`):
+### 7. Close Source (5-Gate Archival)
+After destination verification succeeds, evaluate all 5 safety gates and archive via `UpdateConversation(archived=true)` (never `DeleteConversation`):
 ```bash
-python3 skills/context-handoff/scripts/handoff_cli.py close-source --handoff-id <handoff-id> [--authorized | --standing-preference]
+python3 skills/context-handoff/scripts/handoff_cli.py close-source --handoff-id <handoff-id> [--authorized] [--unsafe <reason>]
 ```
 - Confirmed read-back emits `SOURCE_ARCHIVED_CONFIRMED`.
 - Incomplete gates or archival API failure emits `HANDOFF_VERIFIED_WITH_SOURCE_STILL_ACTIVE` with manual fallback; never delete backups unless explicitly authorized and another recovery record exists.
 
 ### 8. Honest Usage Reporting
-Measure real `transcript.jsonl` occupancy and interval deltas without extrapolating savings:
+Measure real `transcript.jsonl` occupancy and cumulative usage without extrapolating savings:
 ```bash
 python3 skills/context-handoff/scripts/handoff_evidence.py snapshot <transcript.jsonl>
 python3 skills/context-handoff/scripts/handoff_cli.py usage <transcript.jsonl> [...]
