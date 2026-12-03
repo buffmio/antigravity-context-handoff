@@ -42,6 +42,8 @@ BURST_L2_RATIO_THRESHOLD = DEFAULT_BURST_L2_RATIO
 L2_COMPACTION_THRESHOLD = 1
 BURST_WINDOW_SIZE = 5
 REMINDER_TURN_INTERVAL = 8
+L2_HIGH_PRESSURE_TURN_INTERVAL = 3
+L2_RATIO_JUMP_STEP = 0.05
 MAX_SYSTEM_MESSAGE_CHARS = 900
 
 
@@ -61,6 +63,7 @@ def _default_state(now_iso: str) -> dict[str, Any]:
         "compactions": 0,
         "pending_explicit_compaction": False,
         "last_notified_compactions": 0,
+        "last_notified_ratio": None,
         "recent_deltas": [],
         "recent_max_delta": 0,
         "last_level": 0,
@@ -99,6 +102,14 @@ def _normalize_state(raw: Any, now_iso: str) -> tuple[dict[str, Any], bool]:
         else None
     )
 
+    raw_notified_ratio = raw.get("last_notified_ratio")
+    last_notified_ratio = (
+        float(raw_notified_ratio)
+        if isinstance(raw_notified_ratio, (int, float))
+        and not isinstance(raw_notified_ratio, bool)
+        else None
+    )
+
     raw_level = raw.get("last_level")
     last_level = raw_level if type(raw_level) is int and raw_level in (0, 1, 2) else 0
 
@@ -130,6 +141,7 @@ def _normalize_state(raw: Any, now_iso: str) -> tuple[dict[str, Any], bool]:
         "compactions": _non_neg_int(raw.get("compactions")) or 0,
         "pending_explicit_compaction": raw.get("pending_explicit_compaction") is True,
         "last_notified_compactions": _non_neg_int(raw.get("last_notified_compactions")) or 0,
+        "last_notified_ratio": last_notified_ratio,
         "recent_deltas": recent_deltas,
         "recent_max_delta": recent_max_delta,
         "last_level": last_level,
@@ -455,17 +467,33 @@ def _handle_pre_invocation(payload: dict[str, Any], conv_id: str) -> dict[str, A
             state["turns_since_notice"] = 0
         elif level >= 2:
             state["last_level"] = 2
-            if state["compactions"] > state["last_notified_compactions"]:
-                # Each additional lossy compaction triggers an immediate L2 alert.
+            ratio = state["context_ratio"]
+            last_notified_ratio = state["last_notified_ratio"]
+            high_pressure_l2 = reason in {"ratio_l2", "burst_headroom_l2"} or (
+                ratio is not None and ratio >= thresholds["l2_ratio"]
+            )
+            ratio_jumped = bool(
+                high_pressure_l2
+                and ratio is not None
+                and last_notified_ratio is not None
+                and (ratio - last_notified_ratio) >= L2_RATIO_JUMP_STEP - 1e-9
+            )
+            turn_interval = (
+                L2_HIGH_PRESSURE_TURN_INTERVAL
+                if high_pressure_l2
+                else REMINDER_TURN_INTERVAL
+            )
+            if state["compactions"] > state["last_notified_compactions"] or ratio_jumped:
+                # Immediately re-alert on each new lossy compaction or >=5% jump in high-pressure L2.
                 should_notify = True
                 state["turns_since_notice"] = 0
             elif is_new_turn:
                 state["turns_since_notice"] += 1
-                if state["turns_since_notice"] >= REMINDER_TURN_INTERVAL:
+                if state["turns_since_notice"] >= turn_interval:
                     should_notify = True
                     state["turns_since_notice"] = 0
         elif level == 1:
-            # L1 notifies once on crossing and stays silent thereafter (no 8-turn nag).
+            # L1 notifies once on crossing and stays silent thereafter.
             state["last_level"] = 1
         else:
             state["last_level"] = 0
@@ -474,6 +502,7 @@ def _handle_pre_invocation(payload: dict[str, Any], conv_id: str) -> dict[str, A
         state["last_trigger_reason"] = reason
         if should_notify and level >= 2:
             state["last_notified_compactions"] = state["compactions"]
+            state["last_notified_ratio"] = state["context_ratio"]
 
         if input_hash:
             state["last_user_input_hash"] = input_hash

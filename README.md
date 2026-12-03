@@ -64,9 +64,10 @@ While you work, the bundled hooks silently track real context occupancy, recent 
 | Level | Trigger | Behavior |
 | :--- | :--- | :--- |
 | **L1** | Context occupancy `≥ 70%` | Emits once upon threshold crossing, instructing the agent to note current usage at the end of its reply and offer a lossless handoff at the next safe boundary. |
-| **L2** | Context occupancy `≥ 80%`, **or** burst projection `used + recent_max_delta ≥ 85%`, **or** `compactions ≥ 1` | Surfaces a user-visible markdown card recommending an immediate handoff—preserving full state before compaction, or flagging unverified recollections as `UNVERIFIED` after compaction. |
+| **L2 (High Pressure)** | Context occupancy `≥ 80%`, **or** burst projection `used + recent_max_delta ≥ 85%` | Surfaces a user-visible markdown card recommending an immediate lossless handoff before compaction; re-alerts every 3 new user turns or immediately on each additional `≥ 5%` occupancy jump. |
+| **L2 (Post-Compaction)** | `compactions ≥ 1` (while occupancy `< 80%`) | Surfaces a user-visible markdown card recommending verification of on-disk state and `UNVERIFIED` marking; re-alerts immediately on each new compaction, otherwise every 8 new user turns. |
 
-L2 reminders are throttled to at most once every 8 new user turns, with immediate re-notification on upward level transitions or additional compactions. Every alert reports `window_source` and `reason`, and stale session state files are automatically pruned after 30 days.
+Every alert reports `window_source` and `reason`, and stale session state files under `$PLUGIN_DATA/sessions/` are automatically pruned after 30 days.
 
 ### 2. Triggering a Handoff or Usage Report
 
