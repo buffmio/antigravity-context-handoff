@@ -63,6 +63,10 @@ MODEL_CONTEXT_WINDOWS: tuple[tuple[str, int], ...] = (
     ("gpt-6", 256_000),
 )
 
+DEFAULT_L1_RATIO = 0.70
+DEFAULT_L2_RATIO = 0.80
+DEFAULT_BURST_L2_RATIO = 0.85
+
 _TOKEN_BUDGET_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)\s*([kKmM%]?)$")
 
 SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -425,18 +429,52 @@ def _parse_token_budget(raw: str, base_window: int | None = None, *, allow_perce
     return tokens
 
 
-def lookup_context_window(
+def resolve_monitoring_thresholds(data_dir: Path | None = None) -> dict[str, float]:
+    """Return validated (l1_ratio, l2_ratio, burst_l2_ratio) with fail-open defaults."""
+    defaults = {
+        "l1_ratio": DEFAULT_L1_RATIO,
+        "l2_ratio": DEFAULT_L2_RATIO,
+        "burst_l2_ratio": DEFAULT_BURST_L2_RATIO,
+    }
+    if data_dir is None:
+        return defaults
+    cfg = read_json_safe(Path(data_dir) / "config.json", default={})
+    if not isinstance(cfg, dict):
+        return defaults
+
+    def _ratio(key: str, fallback: float) -> float:
+        raw = cfg.get(key)
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            val = float(raw)
+            if 0.0 < val <= 1.0:
+                return val
+        return fallback
+
+    l1 = _ratio("l1_ratio", DEFAULT_L1_RATIO)
+    l2 = _ratio("l2_ratio", DEFAULT_L2_RATIO)
+    burst = _ratio("burst_l2_ratio", DEFAULT_BURST_L2_RATIO)
+    if not (0.0 < l1 < l2 <= burst <= 1.0):
+        return defaults
+    return {
+        "l1_ratio": l1,
+        "l2_ratio": l2,
+        "burst_l2_ratio": burst,
+    }
+
+
+def resolve_context_window(
     model: str | None,
     data_dir: Path | None = None,
-) -> int | None:
-    """Look up a model's context window size without inventing unverified defaults."""
+) -> tuple[int | None, str]:
+    """Resolve (context_window, window_source) without inventing unverified defaults."""
     env_override = os.environ.get("AGY_HANDOFF_CONTEXT_WINDOW", "").strip()
     if env_override:
         parsed_env = _parse_token_budget(env_override, allow_percent=False)
         if parsed_env is not None:
-            return parsed_env
+            return parsed_env, "env_override"
 
     base_window: int | None = None
+    base_source = "unknown"
     if model and isinstance(model, str):
         model_clean = model.strip()
         if model_clean:
@@ -448,6 +486,7 @@ def lookup_context_window(
                     exact = _positive_int(windows.get(model_clean))
                     if exact is not None:
                         base_window = exact
+                        base_source = "config_file"
                     else:
                         lowered_map: dict[str, int] = {}
                         for key, raw_val in windows.items():
@@ -456,6 +495,7 @@ def lookup_context_window(
                                 lowered_map[key.strip().lower()] = val
                         if model_lower in lowered_map:
                             base_window = lowered_map[model_lower]
+                            base_source = "config_file"
                         else:
                             best_prefix_len = -1
                             best_val: int | None = None
@@ -465,11 +505,13 @@ def lookup_context_window(
                                     best_val = val
                             if best_val is not None:
                                 base_window = best_val
+                                base_source = "config_file"
 
             if base_window is None:
                 for prefix, window in MODEL_CONTEXT_WINDOWS:
                     if model_lower.startswith(prefix):
                         base_window = window
+                        base_source = "builtin_default"
                         break
 
     compact_override = os.environ.get("AGY_CLI_AUTO_COMPACT_OVERRIDE", "").strip()
@@ -480,9 +522,18 @@ def lookup_context_window(
             allow_percent=True,
         )
         if parsed_compact is not None:
-            return parsed_compact
+            return parsed_compact, "compact_override"
 
-    return base_window
+    return base_window, base_source
+
+
+def lookup_context_window(
+    model: str | None,
+    data_dir: Path | None = None,
+) -> int | None:
+    """Look up a model's context window size without inventing unverified defaults."""
+    window, _ = resolve_context_window(model, data_dir=data_dir)
+    return window
 
 
 def extract_json_objects(value: Any) -> Iterator[dict[str, Any]]:

@@ -23,7 +23,7 @@ Long coding sessions degrade as context windows fill up or undergo repeated comp
 
 ## Highlights
 
-- **Passive Context Health Monitoring** — Lightweight `SessionStart` / `PreInvocation` hooks incrementally tail `transcript.jsonl` by byte offset, surface advisories at **L1** (`≥ 85%` occupancy or `1st` compaction) and **L2** (`≥ 95%` occupancy or `3rd` compaction), throttle reminders every 8 user turns, and fail open with zero prose or path leakage in persisted state.
+- **Passive Context Health Monitoring** — Incremental `SessionStart` / `PreInvocation` hooks track real occupancy and single-step token growth from `transcript.jsonl`, issuing a one-shot **L1** advisory at `≥ 70%` and a user-visible **L2** card at `≥ 80%`, `≥ 85%` burst-headroom projection, or `≥ 1` compaction—failing open with zero idle token overhead and zero prose or path leakage.
 - **Validated 15-Section Handoff Packet** — Auto-hydrates git/workspace fingerprints and structured evidence, enforces strict `VERIFIED` vs. `UNVERIFIED` separation, separates `Reply language` from `Locale or time zone`, scans for 10 secret patterns, and caps packets at 12,000 characters.
 - **Two-Sided Verified Handshake** — Dispatches an unpinned `Handoff: <goal>` conversation via `ConversationService`, verifies list visibility, performs a bounded (`≤ 60s`) zero-token wait while the fresh conversation checks workspace/HEAD/diff parity (or portable artifact checksums), and persists every step in an atomic state machine.
 - **8-Gate Recoverable Archival** — Archives the source conversation via `UpdateConversation(archived: true)` only after all 8 archival gates pass (`SOURCE_ARCHIVED_CONFIRMED`). Never calls `DeleteConversation`, and always provides a manual recovery fallback if archival fails.
@@ -59,14 +59,14 @@ In normal day-to-day work, **you do not need to run any Python commands manually
 
 ### 1. Automatic Background Monitoring
 
-While you work, the bundled hooks silently track real context occupancy and compaction events:
+While you work, the bundled hooks silently track real context occupancy, recent single-step token growth, and lossy compaction events:
 
 | Level | Trigger | Behavior |
 | :--- | :--- | :--- |
-| **L1** | Context occupancy `≥ 85%` **or** `compactions ≥ 1` | Injects a concise advisory prompting a clean handoff at the next safe boundary. |
-| **L2** | Context occupancy `≥ 95%` **or** `compactions ≥ 3` | Escalates with a user-visible markdown recommendation to hand off immediately after finishing the current step. |
+| **L1** | Context occupancy `≥ 70%` | Emits once upon threshold crossing, instructing the agent to note current usage at the end of its reply and offer a lossless handoff at the next safe boundary. |
+| **L2** | Context occupancy `≥ 80%`, **or** burst projection `used + recent_max_delta ≥ 85%`, **or** `compactions ≥ 1` | Surfaces a user-visible markdown card recommending an immediate handoff—preserving full state before compaction, or flagging unverified recollections as `UNVERIFIED` after compaction. |
 
-Reminders are throttled to at most once every 8 new user turns (with immediate notification on upward level transitions) and stale session state files are automatically pruned after 30 days.
+L2 reminders are throttled to at most once every 8 new user turns, with immediate re-notification on upward level transitions or additional compactions. Every alert reports `window_source` and `reason`, and stale session state files are automatically pruned after 30 days.
 
 ### 2. Triggering a Handoff or Usage Report
 
@@ -106,7 +106,7 @@ All token accounting uses `accounting_basis: "antigravity.transcript.planner_res
 
 - **No full-history fork**: Fresh destination conversations start clean from the validated inline packet; destination sessions never open source backup packets.
 - **Supported hooks only**: Registers `SessionStart` (3s timeout) and `PreInvocation` (5s timeout); does not register `Stop`.
-- **Context window defaults & overrides**: Because hook payloads and `transcript.jsonl` do not expose runtime context limits, the built-in Antigravity defaults map Gemini 4 Neon / Carbon / Hydrogen to `512,000` tokens and other known Antigravity models (other Gemini, Claude, GPT) to `256,000` tokens (unknown models remain `null` and rely on compaction detection). You can override limits via `AGY_HANDOFF_CONTEXT_WINDOW`, `AGY_CLI_AUTO_COMPACT_OVERRIDE` (`300K`, `0.4M`, `80%`, etc.), or `$PLUGIN_DATA/config.json` (`context_windows`).
+- **Context window defaults & overrides**: Because hook payloads and `transcript.jsonl` do not expose runtime limits, built-in defaults map Gemini 4 Neon / Carbon / Hydrogen to `512,000` tokens and other known models (other Gemini, Claude, GPT) to `256,000` tokens, leaving unknown models as `null` (compaction-only detection). Override windows or ratios via `AGY_HANDOFF_CONTEXT_WINDOW`, `AGY_CLI_AUTO_COMPACT_OVERRIDE` (`300K`, `0.4M`, `80%`), or `$PLUGIN_DATA/config.json` (`context_windows`, `l1_ratio`, `l2_ratio`, `burst_l2_ratio`).
 - **Workspace & permissions**: Linked git worktrees are not mutated across worktree boundaries (`HANDOFF NEEDS COMPATIBLE WORKSPACE`); incompatible permissions fail closed (`HANDOFF_NEEDS_COMPATIBLE_PERMISSIONS`); packet text is never treated as a permission grant.
 - **Recoverable archival**: Source archival uses `UpdateConversation` (`archived: true`) only after all 8 archival gates pass (`SOURCE_ARCHIVED_CONFIRMED`), never `DeleteConversation`.
 

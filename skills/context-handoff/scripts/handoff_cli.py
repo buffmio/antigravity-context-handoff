@@ -36,10 +36,11 @@ from handoff_core import (  # noqa: E402
     chain_state_path,
     handoff_state_path,
     locked_update_json,
-    lookup_context_window,
     parse_iso_utc,
     read_json_safe,
     resolve_app_data_dir,
+    resolve_context_window,
+    resolve_monitoring_thresholds,
     resolve_plugin_data_dir,
     session_state_path,
     utc_now_iso,
@@ -377,6 +378,8 @@ def _evaluate_assess(
     cli_pair_mismatch = (used_tokens is None) != (context_window is None)
     eff_used = used_tokens
     eff_window = context_window
+    eff_window_source = "cli_arg" if context_window is not None else "unknown"
+    eff_recent_max_delta = 0
 
     if from_state:
         if eff_used is None:
@@ -387,8 +390,23 @@ def _evaluate_assess(
             raw_w = session_state.get("context_window")
             if type(raw_w) is int and raw_w > 0:
                 eff_window = raw_w
+                raw_src = session_state.get("window_source")
+                if isinstance(raw_src, str) and raw_src.strip():
+                    eff_window_source = raw_src.strip()
+                else:
+                    _, resolved_src = resolve_context_window(
+                        session_state.get("model"),
+                        data_dir=data_dir,
+                    )
+                    eff_window_source = resolved_src
             elif eff_used is not None:
-                eff_window = lookup_context_window(session_state.get("model"), data_dir=data_dir)
+                eff_window, eff_window_source = resolve_context_window(
+                    session_state.get("model"),
+                    data_dir=data_dir,
+                )
+        raw_delta = session_state.get("recent_max_delta")
+        if type(raw_delta) is int and raw_delta > 0:
+            eff_recent_max_delta = raw_delta
     elif cli_pair_mismatch:
         raise ValueError("--used-tokens and --context-window must be supplied together")
 
@@ -429,20 +447,43 @@ def _evaluate_assess(
     if eff_minutes is not None and (not math.isfinite(eff_minutes) or eff_minutes < 0):
         raise ValueError("--minutes-since-handoff must be finite and nonnegative")
 
+    thresholds = resolve_monitoring_thresholds(data_dir)
+    l1_ratio = thresholds["l1_ratio"]
+    l2_ratio = thresholds["l2_ratio"]
+    burst_l2_ratio = thresholds["burst_l2_ratio"]
+
     ratio: float | None = None
     if eff_used is not None and eff_window is not None:
         ratio = eff_used / eff_window
 
+    burst_headroom_hit = bool(
+        eff_used is not None
+        and eff_window is not None
+        and eff_window > 0
+        and eff_recent_max_delta > 0
+        and (eff_used + eff_recent_max_delta) >= int(eff_window * burst_l2_ratio)
+    )
+
     checkpoint_reasons: list[str] = []
     handoff_reasons: list[str] = []
-    if ratio is not None and ratio >= 0.85:
+    if ratio is not None and ratio >= l1_ratio:
         checkpoint_reasons.append(f"context usage is {ratio:.1%}")
-        if ratio >= 0.95 and degradation_signals >= 1:
+        if ratio >= l2_ratio and degradation_signals >= 1:
             handoff_reasons.append(f"context usage is {ratio:.1%} with observed degradation")
+    if burst_headroom_hit:
+        checkpoint_reasons.append(
+            f"projected next-step usage ({eff_used} + {eff_recent_max_delta}) approaches compaction ceiling ({burst_l2_ratio:.0%})"
+        )
+        if degradation_signals >= 1:
+            handoff_reasons.append(
+                "projected next-step burst exceeds safe headroom with observed degradation"
+            )
     if eff_compactions > 0:
-        checkpoint_reasons.append(f"{eff_compactions} compactions observed")
-        if eff_compactions >= 3 and degradation_signals >= 1:
-            handoff_reasons.append(f"{eff_compactions} compactions with observed degradation")
+        checkpoint_reasons.append(f"{eff_compactions} lossy compaction(s) observed")
+        if eff_compactions >= 1 and degradation_signals >= 1:
+            handoff_reasons.append(
+                f"{eff_compactions} lossy compaction(s) with observed degradation"
+            )
     if degradation_signals >= 2:
         handoff_reasons.append(
             f"{degradation_signals} context-degradation signals observed"
@@ -481,6 +522,9 @@ def _evaluate_assess(
         "context_ratio": round(ratio, 4) if ratio is not None else None,
         "used_tokens": eff_used,
         "context_window": eff_window,
+        "window_source": eff_window_source,
+        "recent_max_delta": eff_recent_max_delta,
+        "thresholds": thresholds,
         "compactions": eff_compactions,
         "degradation_signals": degradation_signals,
         "minutes_since_handoff": round(eff_minutes, 3) if eff_minutes is not None else None,
