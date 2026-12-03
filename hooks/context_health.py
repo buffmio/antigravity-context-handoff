@@ -427,8 +427,9 @@ def _handle_pre_invocation(payload: dict[str, Any], conv_id: str) -> dict[str, A
     def _update_state(current: dict[str, Any]) -> dict[str, Any]:
         state, has_existing_state = _normalize_state(current, now_iso)
         prev_hash = state["last_user_input_hash"]
+        # Antigravity PreInvocation invocationNum is 0-indexed (0 = first call of a user turn; >=1 = tool continuation).
         is_new_turn = has_existing_state and (
-            invocation_num == 1
+            invocation_num == 0
             or (bool(input_hash) and input_hash != prev_hash)
         )
 

@@ -35,15 +35,24 @@ Long coding sessions degrade as context windows fill up or undergo repeated comp
 ### Requirements
 
 - [Antigravity](https://antigravity.google) (App, CLI, or IDE)
-- Python 3.10+
+- Python 3.10+ (`python3` on `PATH`)
+- Linux / macOS (or WSL)
 
-### Via Antigravity CLI (Recommended)
+### Via Antigravity CLI (Recommended, No Bash Required)
 
 ```bash
 agy plugin install https://github.com/buffmio/antigravity-context-handoff
 ```
 
-### From a Local Checkout (Development / Environments Without `agy`)
+### Direct Clone (No `agy` CLI or Bash Required)
+
+Antigravity automatically discovers any plugin placed under `~/.gemini/config/plugins/<name>/`:
+
+```bash
+git clone https://github.com/buffmio/antigravity-context-handoff.git ~/.gemini/config/plugins/context-handoff
+```
+
+### From a Local Checkout (Development Sync)
 
 ```bash
 git clone https://github.com/buffmio/antigravity-context-handoff.git
