@@ -20,11 +20,11 @@ Use `skills/context-handoff/scripts/handoff_cli.py` and `skills/context-handoff/
 ## 8-Stage Handoff Protocol
 
 ### 1. Assess Context Pressure
-On `CONTEXT HANDOFF HEALTH CHECK` or explicit user request, run:
+On `CONTEXT HANDOFF HEALTH CHECK`, observed quality/attention drift, or explicit user request, count any independent degradation signals (repeating a failed attempt, forgetting established constraints, conflating `VERIFIED`/`UNVERIFIED` facts, or needlessly re-reading already-inspected files) and run:
 ```bash
-python3 skills/context-handoff/scripts/handoff_cli.py assess --from-state --conversation-id <id>
+python3 skills/context-handoff/scripts/handoff_cli.py assess --from-state --conversation-id <id> [--degradation-signals <n>]
 ```
-Pass `--requested`, `--standing-authorization`, or `--unsafe <reason>` when applicable. Only proceed when ready and safe.
+Pass `--degradation-signals <n>`, `--requested`, `--standing-authorization`, or `--unsafe <reason>` when applicable. Only proceed when ready and safe.
 
 ### 2. Reach a Safe Checkpoint
 Never interrupt active file edits, tests, builds, or uploads. Finish or cleanly pause the current step before preparing the packet.
@@ -42,7 +42,7 @@ python3 skills/context-handoff/scripts/handoff_cli.py validate <packet-path>
 ### 4. Preflight & Dispatch
 Run automated preflight, workspace/permission check, unpinned `Handoff: <goal>` creation, and visibility confirmation:
 ```bash
-python3 skills/context-handoff/scripts/handoff_cli.py dispatch <packet-path> --from-state --source-id <id> --project-id <project> --workspace-root <workspace-root> [--portable-projectless] [--requested | --standing-authorization] [--archival-authorized]
+python3 skills/context-handoff/scripts/handoff_cli.py dispatch <packet-path> --from-state --source-id <id> --project-id <project> --workspace-root <workspace-root> [--portable-projectless] [--degradation-signals <n>] [--requested | --standing-authorization] [--archival-authorized]
 ```
 - `dispatch` inherits the source conversation's model automatically unless `--model <id>` is specified.
 - Pass `--requested` or `--standing-authorization` when readiness requires authorization, and `--archival-authorized` only when source archival is approved.
