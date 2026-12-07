@@ -4,8 +4,15 @@ from __future__ import annotations
 
 import re
 import shlex
+import sys
 from pathlib import Path
 from typing import Any
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+from handoff_core import validate_identifier  # noqa: E402
 
 REQUIRED_SECTIONS: tuple[str, ...] = (
     "Goal & Acceptance Criteria",
@@ -167,18 +174,39 @@ _PLACEHOLDER_RE = re.compile(r"\[(?:fill|todo|tbd)\b[^\]]*\]", re.IGNORECASE)
 _VERIFIED_RE = re.compile(r"\bVERIFIED\b")
 _UNVERIFIED_RE = re.compile(r"\bUNVERIFIED\b")
 _UNVERIFIED_ITEM_LINE_RE = re.compile(
-    r"(?m)^\s*(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*)?UNVERIFIED\b"
+    r"(?m)^\s*(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*|`|\[){0,2}UNVERIFIED\b"
 )
 _INLINE_UNVERIFIED_TAG_RE = re.compile(r"\(UNVERIFIED\)")
 _VERIFIED_ITEM_LINE_RE = re.compile(
-    r"(?m)^\s*(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*)?VERIFIED\b"
+    r"(?m)^\s*(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*|`|\[){0,2}VERIFIED\b"
 )
-_BACKUP_LEAK_RE = re.compile(r"[/\\]backups[/\\]hoff-[A-Za-z0-9_-]+\.md\b")
+_INLINE_VERIFIED_TAG_RE = re.compile(r"\(VERIFIED\)")
+_BACKUP_LEAK_RE = re.compile(
+    r"""(?m)(?:^|[\s"'`(])(?:[^\s"'`]*[/\\])?backups[/\\][A-Za-z0-9_.-]+\.md\b"""
+)
 _HARDCODED_PERMS_CONFIRM_RE = re.compile(
-    r"(?i)\bconfirm\b[^\n`]*?(?<!\[)--permissions-verified\b"
+    r"(?i)handoff_cli\.py(?:[^\n`\\]|\\[^\r\n]|\\\r?\n)*?\bconfirm\b"
+    r"(?:[^\n`\\]|\\[^\r\n]|\\\r?\n)*?(?<!\[)--permissions-verified\b"
 )
 _NON_NULL_SAVINGS_RE = re.compile(
-    r"(?i)\bsavings_percent\s*[:=]\s*(?!null\b|none\b)[^\s,;)]+"
+    r"""(?i)\bsavings_percent\s*[:=]\s*(?!(?P<q>[`"']?)(?:null|none)(?P=q)(?=$|[\s,;.)\]]))[^\s,;)]+"""
+)
+_FILTERED_SECRET_NAMES = frozenset(
+    {
+        "explicit-secret-assignment",
+        "explicit-password-or-client-secret",
+        "credentialed-url",
+    }
+)
+_CODE_ATTR_REF_RE = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+$"
+)
+_PLACEHOLDER_SECRET_SUBSTRINGS: tuple[str, ...] = (
+    "REDACTED",
+    "PLACEHOLDER",
+    "EXAMPLE",
+    "CHANGEME",
+    "YOUR_",
 )
 _REQUIRED_HEADER_KEYS: tuple[tuple[str, str], ...] = (
     ("created", "Created"),
@@ -357,6 +385,39 @@ def _check_required_fields(
             )
 
 
+def _is_benign_secret_match(secret_name: str, match: re.Match[str]) -> bool:
+    """Filter obvious unquoted code attribute references and redacted/placeholder values."""
+    raw = match.group(0)
+    if secret_name == "credentialed-url":
+        after_scheme = raw.split("://", 1)[1]
+        userinfo = after_scheme.split("@", 1)[0]
+        val = userinfo.split(":", 1)[1].strip()
+        is_quoted = False
+    else:
+        rhs = re.split(r"[:=]", raw, maxsplit=1)[1].lstrip()
+        if rhs and rhs[0] in {"'", '"'}:
+            is_quoted = True
+            val = rhs[1:].rstrip(rhs[0]).strip()
+        else:
+            is_quoted = False
+            val = rhs.strip()
+
+    if not val:
+        return True
+    if secret_name != "credentialed-url" and not is_quoted and _CODE_ATTR_REF_RE.match(val):
+        return True
+    if val.startswith("<") and val.endswith(">"):
+        return True
+    if "***" in val:
+        return True
+    if val.lower() == "password":
+        return True
+    val_upper = val.upper()
+    if any(tok in val_upper for tok in _PLACEHOLDER_SECRET_SUBSTRINGS):
+        return True
+    return False
+
+
 def validate_packet_text(
     text: str,
     *,
@@ -372,12 +433,23 @@ def validate_packet_text(
 
     header = parse_packet_header(text)
     for key_lower, display in _REQUIRED_HEADER_KEYS:
-        if not header.get(key_lower, "").strip():
+        val = header.get(key_lower, "").strip()
+        if not val:
             errors.append(f"Missing required packet header field: '- {display}: <value>'")
+        elif val.lower() == "unavailable":
+            errors.append(f"Packet header field '- {display}' must not be 'unavailable'")
+
+    raw_handoff_id = header.get("handoff id", "").strip()
+    if raw_handoff_id and raw_handoff_id.lower() != "unavailable":
+        try:
+            validate_identifier(raw_handoff_id, "handoff_id")
+        except ValueError as exc:
+            errors.append(f"Invalid packet header 'Handoff ID': {exc}")
 
     sections, parse_errors = parse_sections(text)
     errors.extend(parse_errors)
 
+    stripped_sections: dict[str, str] = {}
     for section_name in REQUIRED_SECTIONS:
         if section_name not in sections:
             errors.append(f"Missing required section: {section_name}")
@@ -386,10 +458,12 @@ def validate_packet_text(
         if not body.strip():
             errors.append(f"Empty required section: {section_name}")
             continue
-        _check_required_fields(section_name, body, errors)
+        prose_body = _strip_fenced_blocks(body)
+        stripped_sections[section_name] = prose_body
+        _check_required_fields(section_name, prose_body, errors)
 
-    # Validate enum prefixes on structured fields
-    ws_body = sections.get("Workspace", "")
+    # Validate enum prefixes on structured fields (outside fenced code blocks)
+    ws_body = stripped_sections.get("Workspace", "")
     if ws_body.strip():
         kind_val = _extract_field_value(ws_body, "Kind")
         if kind_val and not kind_val.lower().startswith(_VALID_KIND_PREFIXES):
@@ -402,7 +476,7 @@ def validate_packet_text(
                 f"Section 'Workspace' field 'Compatibility' has invalid value {compat_val!r}"
             )
 
-    state_body = sections.get("Handoff State", "")
+    state_body = stripped_sections.get("Handoff State", "")
     if state_body.strip():
         arch_val = _extract_field_value(state_body, "Source archival")
         if arch_val and arch_val.lower() not in _VALID_ARCHIVAL_VALUES:
@@ -415,35 +489,43 @@ def validate_packet_text(
 
     if _BACKUP_LEAK_RE.search(text):
         errors.append(
-            "Packet must not leak a source-side backup packet path (backups/hoff-*.md)"
+            "Packet must not leak a source-side backup packet path (backups/*.md)"
         )
 
-    verified_body = sections.get("Verified", "")
-    if verified_body.strip():
-        if not _VERIFIED_RE.search(verified_body):
+    if sections.get("Verified", "").strip():
+        verified_prose = stripped_sections.get("Verified", "")
+        if not _VERIFIED_RE.search(verified_prose):
             errors.append(
                 "Section 'Verified' must contain explicit 'VERIFIED' marker"
             )
-        if _UNVERIFIED_ITEM_LINE_RE.search(verified_body) or _INLINE_UNVERIFIED_TAG_RE.search(
-            verified_body
+        if _UNVERIFIED_ITEM_LINE_RE.search(verified_prose) or _INLINE_UNVERIFIED_TAG_RE.search(
+            verified_prose
         ):
             errors.append(
                 "Section 'Verified' must not contain 'UNVERIFIED' entries"
             )
 
-    unverified_body = sections.get("Unverified & Open", "")
-    if unverified_body.strip():
-        if not _UNVERIFIED_RE.search(unverified_body):
+    if sections.get("Unverified & Open", "").strip():
+        unverified_prose = stripped_sections.get("Unverified & Open", "")
+        if not _UNVERIFIED_RE.search(unverified_prose):
             errors.append(
                 "Section 'Unverified & Open' must contain explicit 'UNVERIFIED' marker"
             )
-        if _VERIFIED_ITEM_LINE_RE.search(unverified_body):
+        if _VERIFIED_ITEM_LINE_RE.search(unverified_prose) or _INLINE_VERIFIED_TAG_RE.search(
+            unverified_prose
+        ):
             errors.append(
-                "Section 'Unverified & Open' must not contain line-leading 'VERIFIED' entries"
+                "Section 'Unverified & Open' must not contain 'VERIFIED' entries"
             )
 
     for secret_name, pattern in SECRET_PATTERNS:
-        if pattern.search(text):
+        if secret_name in _FILTERED_SECRET_NAMES:
+            if any(
+                not _is_benign_secret_match(secret_name, m)
+                for m in pattern.finditer(text)
+            ):
+                errors.append(f"Potential secret detected ({secret_name})")
+        elif pattern.search(text):
             errors.append(f"Potential secret detected ({secret_name})")
 
     sentinel_body = sections.get("Next Action & Sentinel", "")
@@ -551,7 +633,8 @@ def hydrate_packet_template(
         )
         working_state = (
             f"{ws_info.get('status_summary') or 'unknown'}; "
-            f"diff_sha256={ws_info.get('diff_sha256') or 'none'}"
+            f"diff_sha256={ws_info.get('diff_sha256') or 'none'}; "
+            f"porcelain_sha256={ws_info.get('porcelain_sha256') or 'none'}"
         )
     else:
         branch_head = f"projectless directory @ {ws_cwd}"
@@ -616,10 +699,10 @@ def hydrate_packet_template(
             "[FILL: explicit locale or time zone, e.g. UTC]"
         ] = locale.strip()
 
-    packet_text = TEMPLATE
-    for placeholder, value in replacements.items():
-        packet_text = packet_text.replace(placeholder, value)
-    return packet_text
+    placeholder_re = re.compile(
+        "|".join(re.escape(placeholder) for placeholder in replacements)
+    )
+    return placeholder_re.sub(lambda m: replacements[m.group(0)], TEMPLATE)
 
 
 def build_destination_prompt(
@@ -632,6 +715,7 @@ def build_destination_prompt(
     portable_projectless: bool,
     archival_authorized: bool,
     confirm_cwd: str | None = None,
+    data_dir: Path | None = None,
 ) -> str:
     """Build the clean destination initial prompt containing the authoritative inline packet.
 
@@ -645,9 +729,17 @@ def build_destination_prompt(
         if isinstance(confirm_cwd, str) and confirm_cwd.strip()
         else ""
     )
+    default_data_dir = (
+        Path.home() / ".gemini" / "antigravity" / "plugin_data" / "context-handoff"
+    ).resolve()
+    data_dir_flag = ""
+    if data_dir is not None:
+        resolved_data_dir = Path(data_dir).expanduser().resolve()
+        if resolved_data_dir != default_data_dir:
+            data_dir_flag = f" --data-dir {shlex.quote(str(resolved_data_dir))}"
     confirm_cmd = (
         f"python3 {cli_ref} confirm --handoff-id {quoted_id}"
-        f"{cwd_flag}{portable_flag} [--permissions-verified]"
+        f"{data_dir_flag}{cwd_flag}{portable_flag} [--permissions-verified]"
     )
 
     lines = [

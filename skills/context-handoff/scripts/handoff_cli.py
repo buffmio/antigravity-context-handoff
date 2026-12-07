@@ -176,7 +176,11 @@ def _evaluate_assess(
 
     if compactions is not None:
         eff_compactions = compactions
-    elif from_state and type(session_state.get("compactions")) is int:
+    elif (
+        from_state
+        and type(session_state.get("compactions")) is int
+        and session_state["compactions"] >= 0
+    ):
         eff_compactions = int(session_state["compactions"])
     else:
         eff_compactions = 0
@@ -347,6 +351,18 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
                    "warnings": val_res["warnings"], "packet_path": val_res["packet_path"]})
             return 1
         file_header = parse_packet_header(from_file_text)
+        for cli_flag, cli_val, hdr_key, hdr_label in (
+            ("--handoff-id", _clean_opt(args.handoff_id), "handoff id", "Handoff ID"),
+            ("--chain-id", _clean_opt(args.chain_id), "chain id", "Chain ID"),
+            ("--source-id", _clean_opt(args.source_id), "source conversation", "Source conversation"),
+            ("--project-id", _clean_opt(args.project_id), "source project", "Source project"),
+        ):
+            hdr_val = _clean_opt(file_header.get(hdr_key))
+            if cli_val and hdr_val and cli_val != hdr_val:
+                return _error(
+                    "prepare",
+                    f"Explicit {cli_flag} {cli_val!r} conflicts with packet header {hdr_label} {hdr_val!r}",
+                )
 
     handoff_id = _clean_opt(args.handoff_id) or _clean_opt(file_header.get("handoff id")) or f"hoff-{uuid.uuid4().hex[:12]}"
     source_id = _clean_opt(args.source_id) or _clean_opt(file_header.get("source conversation")) or _clean_opt(os.environ.get("ANTIGRAVITY_CONVERSATION_ID", ""))
@@ -370,8 +386,17 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
     )
     backup_path = Path(args.output).expanduser().resolve() if args.output else (data_dir / "backups" / f"{handoff_id}.md").resolve()
 
+    guarded_repo_roots: list[Path] = []
     if ws_info["repo_root"] is not None:
-        repo_root_path = Path(ws_info["repo_root"]).resolve()
+        guarded_repo_roots.append(Path(ws_info["repo_root"]).expanduser().resolve())
+    for tracked in ws_info.get("tracked_repos") or []:
+        if (
+            isinstance(tracked, dict)
+            and isinstance(tracked.get("repo_root"), str)
+            and tracked["repo_root"].strip()
+        ):
+            guarded_repo_roots.append(Path(tracked["repo_root"]).expanduser().resolve())
+    for repo_root_path in guarded_repo_roots:
         if backup_path.is_relative_to(repo_root_path):
             return _error("prepare", f"Backup packet path {backup_path} must be outside git repository {repo_root_path}")
 
@@ -412,7 +437,7 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
             archival_authorized=archival_authorized, workspace=ws_info,
             usage_snapshot=usage_snap, created_at=now_iso,
         )
-    except ValueError as exc:
+    except (ValueError, OSError) as exc:
         try:
             backup_path.unlink(missing_ok=True)
         except OSError:
@@ -528,6 +553,13 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             "dispatch",
             f"Explicit --handoff-id {handoff_id_arg!r} conflicts with packet header Handoff ID {header_handoff_id!r}",
         )
+    chain_id_arg = _clean_opt(args.chain_id)
+    header_chain_id = _clean_opt(header.get("chain id"))
+    if chain_id_arg and header_chain_id and chain_id_arg != header_chain_id:
+        return _error(
+            "dispatch",
+            f"Explicit --chain-id {chain_id_arg!r} conflicts with packet header Chain ID {header_chain_id!r}",
+        )
     handoff_id = handoff_id_arg or header_handoff_id or f"hoff-{uuid.uuid4().hex[:12]}"
     try:
         state_path = handoff_state_path(data_dir, handoff_id)
@@ -535,10 +567,22 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         return _error("dispatch", str(exc))
 
     state = read_json_safe(state_path, default={})
+    existing_lifecycle = state.get("lifecycle_state")
+    if existing_lifecycle in {"DISPATCHED", "VISIBLE", "VERIFIED", "ARCHIVED"}:
+        return _error(
+            "dispatch",
+            f"Cannot dispatch handoff_id={handoff_id!r} from lifecycle_state={existing_lifecycle!r}",
+            extra={"handoff_id": handoff_id, "lifecycle_state": existing_lifecycle},
+        )
     prepared_ws = state.get("workspace") if isinstance(state.get("workspace"), dict) else {}
 
     source_id = _clean_opt(args.source_id) or _clean_opt(state.get("source_id")) or _clean_opt(header.get("source conversation")) or _clean_opt(os.environ.get("ANTIGRAVITY_CONVERSATION_ID", ""))
-    chain_id = _clean_opt(args.chain_id) or _clean_opt(state.get("chain_id")) or _clean_opt(header.get("chain id")) or f"chain-{uuid.uuid4().hex[:10]}"
+    if source_id is not None:
+        try:
+            source_id = validate_identifier(source_id, "source_id")
+        except ValueError as exc:
+            return _error("dispatch", str(exc))
+    chain_id = chain_id_arg or _clean_opt(state.get("chain_id")) or header_chain_id or f"chain-{uuid.uuid4().hex[:10]}"
     project_id = _clean_opt(args.project_id) or _clean_opt(state.get("project_id")) or _clean_opt(header.get("source project")) or _clean_opt(os.environ.get("ANTIGRAVITY_PROJECT_ID", ""))
     archival_authorized = bool(args.archival_authorized or state.get("archival_authorized", False))
 
@@ -562,6 +606,10 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         _emit({
             "command": "dispatch", "handoff_id": handoff_id, "chain_id": chain_id,
             "decision": "handoff-deferred" if args.unsafe else assess_res["decision"],
+            "handoff_reasons": assess_res["handoff_reasons"],
+            "checkpoint_reasons": assess_res["checkpoint_reasons"],
+            "auto_signal_reasons": assess_res["auto_signal_reasons"],
+            "warnings": assess_res["warnings"],
             "unsafe_reasons": list(args.unsafe),
             "lifecycle_state": state.get("lifecycle_state", "PREPARED"),
             "packet": packet_text,
@@ -603,7 +651,10 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         )
         if ws_info["workspace_kind"] == "projectless directory" and not portable:
             incompat_msg += " Pass --portable-projectless if portable non-git handoff is intended."
-        record_blocked(state_path, block_reason="workspace", blockers=[incompat_msg], extra_top=base_meta)
+        try:
+            record_blocked(state_path, block_reason="workspace", blockers=[incompat_msg], extra_top=base_meta)
+        except ValueError as exc:
+            return _error("dispatch", str(exc))
         _emit({
             "command": "dispatch", "handoff_id": handoff_id, "chain_id": chain_id,
             "decision": "HANDOFF NEEDS COMPATIBLE WORKSPACE", "lifecycle_state": "BLOCKED",
@@ -614,6 +665,13 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
     # 4. Model inheritance, prompt building (never embedding backup_path), and CreateConversation
     title = normalize_handoff_title(args.title, val_res["sections"])
     backup_path = state.get("backup_packet_path") or str(packet_path.resolve())
+    if isinstance(backup_path, str) and backup_path.strip():
+        resolved_backup_str = str(Path(backup_path).expanduser().resolve())
+        if backup_path.strip() in packet_text or resolved_backup_str in packet_text:
+            return _error(
+                "dispatch",
+                "Packet text must not leak the source-side backup packet path",
+            )
     dest_model = _clean_opt(args.model)
     if dest_model is None and isinstance(state.get("usage_snapshot"), dict):
         dest_model = _clean_opt(state["usage_snapshot"].get("model"))
@@ -625,6 +683,7 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         source_id=source_id, packet_text=packet_text,
         portable_projectless=portable, archival_authorized=archival_authorized,
         confirm_cwd=(ws_info["cwd"] if ws_info.get("subdirectory_of_root") else None),
+        data_dir=data_dir,
     )
 
     try:
@@ -634,7 +693,10 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             environment_id=args.environment_id, tags=["context-handoff", f"chain:{chain_id}"], model=dest_model,
         )
     except PermissionDeniedError as exc:
-        record_blocked(state_path, block_reason="permissions", blockers=[str(exc)], extra_top=base_meta)
+        try:
+            record_blocked(state_path, block_reason="permissions", blockers=[str(exc)], extra_top=base_meta)
+        except ValueError as v_exc:
+            return _error("dispatch", str(v_exc))
         _emit({
             "command": "dispatch", "handoff_id": handoff_id, "chain_id": chain_id,
             "decision": "handoff-needs-compatible-permissions", "lifecycle_state": "BLOCKED",
@@ -653,11 +715,14 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
     if not dest_id:
         return _error("dispatch", "CreateConversation returned no conversation id")
 
-    record_dispatched(
-        state_path, destination_id=dest_id, title=title, model=dest_model,
-        archival_authorized=archival_authorized, workspace=ws_info, backup_packet_path=backup_path,
-        source_id=source_id, project_id=project_id, chain_id=chain_id, handoff_id=handoff_id,
-    )
+    try:
+        record_dispatched(
+            state_path, destination_id=dest_id, title=title, model=dest_model,
+            archival_authorized=archival_authorized, workspace=ws_info, backup_packet_path=backup_path,
+            source_id=source_id, project_id=project_id, chain_id=chain_id, handoff_id=handoff_id,
+        )
+    except ValueError as exc:
+        return _error("dispatch", str(exc))
 
     # 5. Verify destination visibility (PermissionDeniedError propagates; RPC errors become blockers)
     try:
@@ -667,18 +732,26 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             wait_transcript_sec=args.wait_transcript_sec,
         )
     except PermissionDeniedError as exc:
-        record_blocked(state_path, block_reason="permissions", blockers=[str(exc)], extra_dest={"id": dest_id})
+        try:
+            record_blocked(state_path, block_reason="permissions", blockers=[str(exc)], extra_dest={"id": dest_id})
+        except ValueError as v_exc:
+            return _error("dispatch", str(v_exc))
         _emit({
             "command": "dispatch", "handoff_id": handoff_id, "destination_id": dest_id,
             "lifecycle_state": "BLOCKED", "block_reason": "permissions",
             "error": str(exc), "packet": packet_text,
         })
         return 1
+    except ValueError as exc:
+        return _error("dispatch", str(exc))
 
-    vis_state = record_visibility(
-        state_path, visibility_verified=vis["visibility_verified"],
-        transcript_path=vis["transcript_path"], blockers=vis["visibility_blockers"],
-    )
+    try:
+        vis_state = record_visibility(
+            state_path, visibility_verified=vis["visibility_verified"],
+            transcript_path=vis["transcript_path"], blockers=vis["visibility_blockers"],
+        )
+    except ValueError as exc:
+        return _error("dispatch", str(exc))
     payload: dict[str, Any] = {
         "command": "dispatch", "handoff_id": handoff_id, "chain_id": chain_id,
         "source_id": source_id, "destination_id": dest_id, "destination_model": dest_model,
@@ -704,10 +777,15 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
                 timeout_sec=args.timeout, poll_interval=args.poll_interval,
             )
         except PermissionDeniedError as exc:
-            record_blocked(state_path, block_reason="permissions", blockers=[str(exc)])
+            try:
+                record_blocked(state_path, block_reason="permissions", blockers=[str(exc)])
+            except ValueError as v_exc:
+                return _error("dispatch", str(v_exc))
             payload.update({"lifecycle_state": "BLOCKED", "block_reason": "permissions", "error": str(exc)})
             _emit(payload)
             return 1
+        except ValueError as exc:
+            return _error("dispatch", str(exc))
         payload["handshake"] = hs_res
         if hs_lifecycle is not None:
             payload["lifecycle_state"] = hs_lifecycle
@@ -761,10 +839,13 @@ def _cmd_confirm(args: argparse.Namespace) -> int:
     else:
         status, perms_ok, reason = "verified", bool(args.permissions_verified), args.reason
 
-    updated = record_handshake(
-        state_path, status=status, permissions_verified=perms_ok,
-        source="confirm", mismatches=mismatches, reason=reason,
-    )
+    try:
+        updated = record_handshake(
+            state_path, status=status, permissions_verified=perms_ok,
+            source="confirm", mismatches=mismatches, reason=reason,
+        )
+    except ValueError as exc:
+        return _error("confirm", str(exc))
     _emit({
         "command": "confirm", "handoff_id": handoff_id, "status": status,
         "marker": HANDSHAKE_STATUS_TO_MARKER[status],
@@ -801,7 +882,10 @@ def _cmd_await_handshake(args: argparse.Namespace) -> int:
             timeout_sec=args.timeout, poll_interval=args.poll_interval,
         )
     except PermissionDeniedError as exc:
-        record_blocked(state_path, block_reason="permissions", blockers=[str(exc)])
+        try:
+            record_blocked(state_path, block_reason="permissions", blockers=[str(exc)])
+        except ValueError as v_exc:
+            return _error("await-handshake", str(v_exc))
         _emit({
             "command": "await-handshake", "handoff_id": handoff_id, "destination_id": dest_id,
             "status": "needs-compatible-permissions", "lifecycle_state": "BLOCKED",
@@ -880,7 +964,10 @@ def _cmd_close_source(args: argparse.Namespace) -> int:
 
     def _emit_archived(*, already_archived: bool, persist: bool = True) -> int:
         if persist:
-            record_archived(state_path, already_archived=already_archived)
+            try:
+                record_archived(state_path, already_archived=already_archived)
+            except ValueError as exc:
+                return _error("close-source", str(exc))
         cleaned = _cleanup_source_session_state(data_dir, source_id)
         out: dict[str, Any] = {
             "command": "close-source", "handoff_id": handoff_id, "source_id": source_id,
@@ -908,7 +995,10 @@ def _cmd_close_source(args: argparse.Namespace) -> int:
         error: str | None = None,
         can_archive_manually: bool | None = None,
     ) -> int:
-        updated = record_archive_blocked(state_path, handshake_ok=ok, blockers=blockers_list, error=error)
+        try:
+            updated = record_archive_blocked(state_path, handshake_ok=ok, blockers=blockers_list, error=error)
+        except ValueError as exc:
+            return _error("close-source", str(exc))
         allow_manual = ok if can_archive_manually is None else bool(can_archive_manually)
         out: dict[str, Any] = {
             "command": "close-source", "handoff_id": handoff_id,
@@ -934,7 +1024,7 @@ def _cmd_close_source(args: argparse.Namespace) -> int:
             annotations = client.get_conversation(source_id).get("annotations")
             if isinstance(annotations, dict) and annotations.get("archived") is True:
                 return _emit_archived(already_archived=True)
-        except (PermissionDeniedError, ConversationServiceError) as exc:
+        except (PermissionDeniedError, ConversationServiceError, ValueError) as exc:
             api_probe_error = str(exc)
 
     blockers = list(pre_blockers) + list(auth_blockers)
@@ -962,7 +1052,7 @@ def _cmd_close_source(args: argparse.Namespace) -> int:
         confirmed = isinstance(annotations, dict) and annotations.get("archived") is True
         if not confirmed:
             err_msg = "GetConversation read-back did not confirm annotations.archived == true"
-    except (PermissionDeniedError, ConversationServiceError) as exc:
+    except (PermissionDeniedError, ConversationServiceError, ValueError) as exc:
         err_msg = str(exc)
 
     if confirmed:

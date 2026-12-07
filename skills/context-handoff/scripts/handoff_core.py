@@ -62,6 +62,16 @@ LIFECYCLE_STATES: tuple[str, ...] = (
 
 _TOKEN_BUDGET_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)\s*([kKmM%]?)$")
 _FAILED_STEP_STATUSES = frozenset({"CANCELLED", "CANCELED", "FAILED", "ERROR"})
+_INCOMPLETE_COMPACTION_STATUSES = _FAILED_STEP_STATUSES | frozenset(
+    {"RUNNING", "PENDING", "IN_PROGRESS", "SKIPPED"}
+)
+_PROVIDER_PREFIXES: tuple[str, ...] = (
+    "models/",
+    "google/",
+    "anthropic/",
+    "openai/",
+    "vertex/",
+)
 
 _THREAD_LOCKS: dict[Path, threading.Lock] = {}
 _THREAD_LOCKS_GUARD = threading.Lock()
@@ -227,33 +237,58 @@ def locked_update_json(
         thread_lock.acquire()
 
     try:
-        with open(lock_path, "a+", encoding="utf-8") as lock_file:
-            if fcntl is not None:
-                if deadline is None:
-                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-                else:
-                    while True:
-                        try:
-                            fcntl.flock(
-                                lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB
-                            )
-                            break
-                        except BlockingIOError as exc:
-                            if time.monotonic() >= deadline:
-                                raise TimeoutError(
-                                    f"Timed out acquiring file lock for {lock_path}"
-                                ) from exc
-                            time.sleep(0.01)
+        while True:
+            lock_file = open(lock_path, "a+", encoding="utf-8")
             try:
-                current = read_json_safe(target, default={})
-                updated = updater(current)
-                if not isinstance(updated, dict):
-                    raise TypeError("updater must return a dict")
-                atomic_write_json(target, updated)
-                return updated
-            finally:
                 if fcntl is not None:
-                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                    if deadline is None:
+                        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                    else:
+                        while True:
+                            try:
+                                fcntl.flock(
+                                    lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB
+                                )
+                                break
+                            except BlockingIOError as exc:
+                                if time.monotonic() >= deadline:
+                                    raise TimeoutError(
+                                        f"Timed out acquiring file lock for {lock_path}"
+                                    ) from exc
+                                time.sleep(0.01)
+                    # Guard against POSIX flock-unlink inode split race.
+                    try:
+                        fd_stat = os.fstat(lock_file.fileno())
+                        path_stat = os.stat(lock_path)
+                        if fd_stat.st_ino != path_stat.st_ino or fd_stat.st_dev != path_stat.st_dev:
+                            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                            lock_file.close()
+                            if deadline is not None and time.monotonic() >= deadline:
+                                raise TimeoutError(
+                                    f"Timed out acquiring stable lock inode for {lock_path}"
+                                )
+                            continue
+                    except OSError:
+                        fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                        lock_file.close()
+                        if deadline is not None and time.monotonic() >= deadline:
+                            raise TimeoutError(
+                                f"Timed out acquiring stable lock inode for {lock_path}"
+                            )
+                        continue
+                try:
+                    current = read_json_safe(target, default={})
+                    updated = updater(current)
+                    if not isinstance(updated, dict):
+                        raise TypeError("updater must return a dict")
+                    atomic_write_json(target, updated)
+                    return updated
+                finally:
+                    if fcntl is not None:
+                        fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            finally:
+                if not lock_file.closed:
+                    lock_file.close()
     finally:
         thread_lock.release()
 
@@ -370,7 +405,8 @@ def resolve_monitoring_thresholds(
 
     l1 = _ratio("l1_ratio", DEFAULT_L1_RATIO)
     l2 = _ratio("l2_ratio", DEFAULT_L2_RATIO)
-    burst = _ratio("burst_l2_ratio", DEFAULT_BURST_L2_RATIO)
+    default_burst = max(DEFAULT_BURST_L2_RATIO, l2)
+    burst = _ratio("burst_l2_ratio", default_burst)
     if not (0.0 < l1 < l2 <= burst <= 1.0):
         return defaults
     return {
@@ -390,7 +426,7 @@ def resolve_quality_check_tokens(
     if not isinstance(config, dict) or "quality_check_tokens" not in config:
         return DEFAULT_QUALITY_CHECK_TOKENS
     raw = config.get("quality_check_tokens")
-    if raw is None or (type(raw) is int and raw == 0):
+    if raw is None or raw is False or (type(raw) is int and raw == 0):
         return None
     if type(raw) is int and raw > 0:
         return raw
@@ -407,7 +443,7 @@ def resolve_quality_check_steps(
     if not isinstance(config, dict) or "quality_check_steps" not in config:
         return DEFAULT_QUALITY_CHECK_STEPS
     raw = config.get("quality_check_steps")
-    if raw is None or (type(raw) is int and raw == 0):
+    if raw is None or raw is False or (type(raw) is int and raw == 0):
         return None
     if type(raw) is int and raw > 0:
         return raw
@@ -460,10 +496,23 @@ def resolve_context_window(
                             base_source = "config_file"
 
             if base_window is None:
+                norm_model = model_lower
+                for provider_prefix in _PROVIDER_PREFIXES:
+                    if norm_model.startswith(provider_prefix):
+                        norm_model = norm_model[len(provider_prefix) :]
+                        break
                 best_builtin_len = -1
                 best_builtin_val: int | None = None
                 for prefix, window in MODEL_CONTEXT_WINDOWS:
-                    if model_lower.startswith(prefix) and len(prefix) > best_builtin_len:
+                    if not norm_model.startswith(prefix):
+                        continue
+                    # For non-hyphenated short prefixes (e.g. 'gpt-5'), require end or separator boundary
+                    # so 'gpt-5' does not accidentally match 'gpt-50'.
+                    if not prefix.endswith("-") and len(norm_model) > len(prefix):
+                        next_ch = norm_model[len(prefix)]
+                        if next_ch.isalnum():
+                            continue
+                    if len(prefix) > best_builtin_len:
                         best_builtin_len = len(prefix)
                         best_builtin_val = window
                 if best_builtin_val is not None:
@@ -492,7 +541,7 @@ def is_explicit_compaction_step(step: dict[str, Any]) -> bool:
     ):
         return False
     status = step.get("status")
-    if isinstance(status, str) and status.strip().upper() in _FAILED_STEP_STATUSES:
+    if isinstance(status, str) and status.strip().upper() in _INCOMPLETE_COMPACTION_STATUSES:
         return False
     return True
 
@@ -526,6 +575,25 @@ def is_burst_headroom_hit(
     )
 
 
+def _iter_embedded_json_objects(text: str) -> Iterator[dict[str, Any]]:
+    """Extract JSON objects embedded inside mixed text using JSONDecoder.raw_decode."""
+    decoder = json.JSONDecoder()
+    pos = 0
+    length = len(text)
+    while pos < length:
+        brace = text.find("{", pos)
+        if brace == -1:
+            break
+        try:
+            obj, end = decoder.raw_decode(text, brace)
+        except json.JSONDecodeError:
+            pos = brace + 1
+            continue
+        if isinstance(obj, dict):
+            yield from extract_json_objects(obj)
+        pos = max(end, brace + 1)
+
+
 def extract_json_objects(value: Any) -> Iterator[dict[str, Any]]:
     """Yield dict objects from nested Python containers, full JSON strings, or JSONL."""
     if isinstance(value, dict):
@@ -546,15 +614,19 @@ def extract_json_objects(value: Any) -> Iterator[dict[str, Any]]:
         try:
             parsed = json.loads(stripped)
         except json.JSONDecodeError:
+            found_any = False
             for line in stripped.splitlines():
                 line_s = line.strip()
-                if not line_s:
+                if not line_s or line_s[0] not in "{[\"":
                     continue
                 try:
                     parsed_line = json.loads(line_s)
                 except json.JSONDecodeError:
                     continue
+                found_any = True
                 yield from extract_json_objects(parsed_line)
+            if not found_any and "{" in stripped:
+                yield from _iter_embedded_json_objects(stripped)
         else:
             yield from extract_json_objects(parsed)
 
@@ -573,10 +645,13 @@ def load_transcript_full_contents(
     transcript_path: Path,
     *,
     strict: bool = False,
+    step_indices: set[int] | None = None,
 ) -> dict[int, str]:
     """Load step_index -> content mappings from sibling transcript_full.jsonl."""
     full_path = Path(transcript_path).parent / "transcript_full.jsonl"
     if not full_path.is_file():
+        return {}
+    if step_indices is not None and not step_indices:
         return {}
     mapping: dict[int, str] = {}
     errors_mode = "strict" if strict else "replace"
@@ -603,7 +678,8 @@ def load_transcript_full_contents(
                 idx = obj.get("step_index")
                 content = obj.get("content")
                 if type(idx) is int and idx >= 0 and isinstance(content, str):
-                    mapping[idx] = content
+                    if step_indices is None or idx in step_indices:
+                        mapping[idx] = content
     except OSError:
         if strict:
             raise

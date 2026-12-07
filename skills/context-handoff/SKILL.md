@@ -5,7 +5,7 @@ description: Prepare, validate, dispatch, verify, and optionally close lossless 
 
 # Context Handoff
 
-Use the single unified CLI (`$CLI`, default `~/.gemini/config/plugins/context-handoff/skills/context-handoff/scripts/handoff_cli.py`, or `$PLUGIN_DIR/skills/context-handoff/scripts/handoff_cli.py`) exposing 10 deterministic subcommands: `assess`, `prepare`, `validate`, `dispatch`, `await-handshake`, `confirm`, `close-source`, `snapshot`, `usage`, and `status`. Never fork full-history context; every transfer uses an explicit validated packet and two-sided handshake.
+Use the single unified CLI (`$CLI`, default `~/.gemini/config/plugins/context-handoff/skills/context-handoff/scripts/handoff_cli.py`, or `$PLUGIN_DIR/skills/context-handoff/scripts/handoff_cli.py`) exposing 10 deterministic subcommands: `assess`, `prepare`, `validate`, `dispatch`, `await-handshake`, `confirm`, `close-source`, `snapshot`, `usage`, and `status`. When using a custom `--data-dir`, pass the same `--data-dir` to every subcommand in the workflow. Never fork full-history context; every transfer uses an explicit validated packet and two-sided handshake.
 
 ## Non-Negotiable Guarantees
 
@@ -25,7 +25,7 @@ On `CONTEXT HANDOFF HEALTH CHECK`, `CONTEXT HANDOFF QUALITY CHECK`, observed att
 ```bash
 python3 "$CLI" assess --from-state --conversation-id <id> [--data-dir <dir>] [--degradation-signals <n>] [--requested | --standing-authorization] [--unsafe <reason>]
 ```
-`assess --from-state` fuses Hook objective signals (`long_trajectory`, `tool_thrashing`, `redundant_reads`, `output_noise_pressure`, `rewind_churn`, `soft_trim_loss`) via `max(reported, auto)` and upgrades `L1 + >=1` signal to handoff. Only proceed when ready and safe.
+`assess --from-state` fuses Hook objective signals (`long_trajectory`, `tool_thrashing`, `redundant_reads`, `output_noise_pressure`, `rewind_churn`, `soft_trim_loss`) via `max(reported, auto)` and upgrades `L1 + >=1` signal to handoff (`l1_degradation_l2` also escalates Hook `L1 + >=1` objective signal to L2). Only proceed when ready and safe.
 
 ### 2. Reach a Safe Checkpoint
 Never interrupt active file edits, tests, builds, or uploads. Finish or cleanly pause the current step before preparing the packet.
@@ -33,7 +33,7 @@ Never interrupt active file edits, tests, builds, or uploads. Finish or cleanly 
 ### 3. Prepare & Validate Packet
 Generate a hydrated 9-section skeleton and exclusive out-of-repo backup, or validate and save an already authored packet via `--from-file`:
 ```bash
-python3 "$CLI" prepare --workspace-root <root> [--portable-projectless] [--track-repo <subrepo>] [--parent-handoff-id <id> --chain-hop <n>] --source-id <id> --project-id <project> [--transcript <transcript.jsonl>] --goal "<goal>" --reply-language "<lang>" --locale "<tz>" [--archival-authorized] [--from-file <draft.md>]
+python3 "$CLI" prepare --workspace-root <root> [--cwd <dir>] [--portable-projectless] [--track-repo <subrepo>] [--chain-id <id> --parent-handoff-id <id> --chain-hop <n>] --source-id <id> --project-id <project> [--transcript <transcript.jsonl>] --goal "<goal>" --reply-language "<lang>" --locale "<tz>" [--archival-authorized] [--from-file <draft.md>]
 ```
 Pass `--portable-projectless` for non-Git directories (with `--track-repo <subrepo>` to fingerprint nested Git repos, or `--cwd <git-subdir>` for a Git subdirectory). Fill all 9 sections without placeholders or secrets (max 12,000 chars); for mid-flight code work, include a brief active Code Map (key files/symbols), dirty-diff semantics, and key design rationale, and compress settled milestones on multi-hop chains. Then validate:
 ```bash
@@ -45,7 +45,7 @@ Run workspace/telemetry preflight, create an unpinned `Handoff: <goal>` conversa
 ```bash
 python3 "$CLI" dispatch --handoff-id <handoff-id> [--from-state] [--degradation-signals <n>] [--requested | --standing-authorization] [--archival-authorized] [--await]
 ```
-- When `--handoff-id` references a `PREPARED` transaction, `dispatch` automatically inherits `backup_packet_path`, `source_id`, `project_id`, `workspace_roots`, `portable_projectless`, and `archival_authorized`.
+- When `--handoff-id` references a `PREPARED` transaction, `dispatch` automatically inherits `backup_packet_path`, `source_id`, `project_id`, `workspace_roots`, `cwd`, `tracked_repos`, `chain_id`, `portable_projectless`, and `archival_authorized`.
 - `HANDOFF NEEDS COMPATIBLE WORKSPACE`, `handoff-needs-compatible-permissions`, or `HANDOFF_VISIBILITY_UNVERIFIED`: stop, do not archive source, and surface the copyable packet or error.
 - If ConversationService is unavailable, output the full validated packet verbatim for manual copy.
 
@@ -57,11 +57,11 @@ python3 "$CLI" await-handshake --handoff-id <handoff-id>
 
 ### 6. Atomic Destination Handshake
 In the fresh destination conversation:
-1. Reply in `Reply language` immediately and never open any source backup packet.
-2. Run only the smallest `Next Action & Sentinel` checks and verify effective permissions honestly.
+1. Reply in `Reply language` immediately, restate the goal and `VERIFIED`/`UNVERIFIED` boundary first, and never open any source backup packet.
+2. Run only the smallest `Next Action & Sentinel` checks, verify effective permissions honestly, and pass `--permissions-verified` only after confirming permissions match.
 3. Run ONE atomic workspace-verification + handshake command:
    ```bash
-   python3 "$CLI" confirm --handoff-id <handoff-id> [--portable-projectless] [--permissions-verified] [--status <regression|needs-compatible-permissions> --reason "<detail>"]
+   python3 "$CLI" confirm --handoff-id <handoff-id> [--cwd <dir>] [--portable-projectless] [--permissions-verified] [--status <regression|needs-compatible-permissions> --reason "<detail>"]
    ```
 4. Emit the exact standalone status marker line matching the outcome: `HANDOFF VERIFIED`, `HANDOFF REGRESSION`, or `HANDOFF NEEDS COMPATIBLE PERMISSIONS`.
 
@@ -76,7 +76,7 @@ python3 "$CLI" close-source --handoff-id <handoff-id> [--authorized] [--unsafe <
 ### 8. Honest Usage & Transaction Status
 Inspect real `transcript.jsonl` occupancy, cross-chain cumulative totals, or transaction state (`PREPARED`, `DISPATCHED`, `VISIBLE`, `VERIFIED`, `BLOCKED`, `ARCHIVED`):
 ```bash
-python3 "$CLI" snapshot <transcript.jsonl> [--until <iso-utc>]
+python3 "$CLI" snapshot <transcript.jsonl> [--until <iso-utc>] [--conversation-id <id>]
 python3 "$CLI" usage <transcript.jsonl> [...]
 python3 "$CLI" status --handoff-id <handoff-id>
 ```

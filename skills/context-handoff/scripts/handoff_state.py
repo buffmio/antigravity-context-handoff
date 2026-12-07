@@ -159,6 +159,8 @@ def record_blocked(
     now_iso = utc_now_iso()
 
     def _updater(current: dict[str, Any]) -> dict[str, Any]:
+        if current.get("lifecycle_state") == "ARCHIVED":
+            raise ValueError("Cannot transition ARCHIVED handoff transaction to BLOCKED")
         updated = _ensure_v2_scaffold(current, now_iso)
         if extra_top:
             for key, value in extra_top.items():
@@ -208,6 +210,11 @@ def record_dispatched(
     now_iso = utc_now_iso()
 
     def _updater(current: dict[str, Any]) -> dict[str, Any]:
+        existing_lifecycle = current.get("lifecycle_state")
+        if existing_lifecycle in {"DISPATCHED", "VISIBLE", "VERIFIED", "ARCHIVED"}:
+            raise ValueError(
+                f"Cannot dispatch handoff_id={handoff_id!r} from lifecycle_state={existing_lifecycle!r}"
+            )
         updated = _ensure_v2_scaffold(current, now_iso)
         updated["handoff_id"] = handoff_id
         updated["chain_id"] = chain_id
@@ -261,6 +268,10 @@ def record_visibility(
                 updated["block_reason"] = None
                 updated.pop("blockers", None)
         else:
+            if updated.get("lifecycle_state") in {"VERIFIED", "ARCHIVED"}:
+                raise ValueError(
+                    f"Cannot downgrade lifecycle_state={updated.get('lifecycle_state')!r} on failed visibility check"
+                )
             updated["lifecycle_state"] = "BLOCKED"
             updated["block_reason"] = "visibility"
         updated["updated_at"] = now_iso
@@ -291,9 +302,19 @@ def record_handshake(
     clean_reason = reason.strip() if isinstance(reason, str) and reason.strip() else None
 
     def _updater(current: dict[str, Any]) -> dict[str, Any]:
+        if current.get("lifecycle_state") == "ARCHIVED":
+            raise ValueError("Cannot record handshake on ARCHIVED handoff transaction")
         updated = _ensure_v2_scaffold(current, now_iso)
         existing_status = updated["handshake"].get("status")
+        existing_source = updated["handshake"].get("source")
         if source == "persisted_state" and existing_status in HANDSHAKE_STATUSES:
+            return current if current else updated
+        # Deterministic confirm tool output must never be downgraded or overwritten by planner prose.
+        if (
+            source == "planner_response"
+            and existing_source == "confirm"
+            and existing_status in HANDSHAKE_STATUSES
+        ):
             return current if current else updated
 
         perms_ok = bool(permissions_verified) and status == "verified"
@@ -386,8 +407,7 @@ def evaluate_closure_gates(
         bp = Path(backup_raw)
         if bp.is_file():
             try:
-                bp.read_text(encoding="utf-8")
-                backup_readable = True
+                backup_readable = bool(bp.read_text(encoding="utf-8").strip())
             except (OSError, UnicodeDecodeError):
                 backup_readable = False
     if not backup_readable:
@@ -423,11 +443,7 @@ def record_archived(
         updated.pop("blockers", None)
         updated["closure"] = {
             "archived_confirmed": True,
-            "archived_at": (
-                existing_archived_at
-                if already_archived and existing_archived_at
-                else now_iso
-            ),
+            "archived_at": existing_archived_at if existing_archived_at else now_iso,
             "blockers": [],
             "error": None,
         }

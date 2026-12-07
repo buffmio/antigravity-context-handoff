@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -36,9 +38,53 @@ _MARKER_TO_STATUS: dict[str, str] = {
     marker: status for status, marker in HANDSHAKE_STATUS_TO_MARKER.items()
 }
 _MARKER_LINE_RE = re.compile(
-    r"^\s*(HANDOFF VERIFIED|HANDOFF REGRESSION|HANDOFF NEEDS COMPATIBLE PERMISSIONS)\b"
+    r"^\s*(HANDOFF VERIFIED|HANDOFF REGRESSION|HANDOFF NEEDS COMPATIBLE PERMISSIONS)\s*$"
 )
 _CONFIRM_CMD_RE = re.compile(r"\bconfirm\b")
+_FENCE_OPEN_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_MAX_HTTP_RESPONSE_BYTES = 16 * 1024 * 1024
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        raise urllib.error.HTTPError(req.full_url, code, f"Redirects are disallowed ({msg})", headers, fp)
+
+
+def _strip_fenced_blocks(text: str) -> str:
+    kept: list[str] = []
+    fence_char: str | None = None
+    fence_len = 0
+    for line in text.splitlines():
+        if fence_char is not None:
+            stripped_l = line.lstrip()
+            if (
+                stripped_l.startswith(fence_char * fence_len)
+                and not stripped_l.rstrip()[fence_len:].strip(fence_char)
+            ):
+                fence_char = None
+                fence_len = 0
+            continue
+        fence_match = _FENCE_OPEN_RE.match(line)
+        if fence_match:
+            marker, info = fence_match.group(1), fence_match.group(2)
+            if not (marker[0] == "`" and "`" in info):
+                fence_char = marker[0]
+                fence_len = len(marker)
+                continue
+        kept.append(line)
+    return "\n".join(kept)
+
+
+def _validate_finite_float(value: float, name: str, *, allow_zero: bool = True) -> float:
+    val = float(value)
+    if not math.isfinite(val):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    if allow_zero and val < 0:
+        raise ValueError(f"{name} cannot be negative, got {value!r}")
+    if not allow_zero and val <= 0:
+        raise ValueError(f"{name} must be positive, got {value!r}")
+    return val
 
 
 class ConversationServiceError(RuntimeError):
@@ -85,9 +131,7 @@ class ConversationClient:
         self.address = raw_addr.strip()
         self.base_url = _normalize_base_url(self.address)
         self.csrf_token = raw_csrf.strip()
-        self.timeout = float(timeout)
-        if self.timeout <= 0:
-            raise ValueError("timeout must be positive")
+        self.timeout = _validate_finite_float(timeout, "timeout", allow_zero=False)
 
     def _call(self, method: str, payload: dict[str, Any]) -> dict[str, Any]:
         if not self.base_url:
@@ -102,13 +146,21 @@ class ConversationClient:
         }
         req = urllib.request.Request(url, data=body_bytes, headers=headers, method="POST")
 
+        parsed_url = urllib.parse.urlparse(url)
+        host = (parsed_url.hostname or "").lower()
+        handlers: list[Any] = [_NoRedirectHandler()]
+        if host in _LOOPBACK_HOSTS:
+            # Never forward loopback LS requests or x-antigravity-csrf-token to external proxies.
+            handlers.insert(0, urllib.request.ProxyHandler({}))
+        opener = urllib.request.build_opener(*handlers)
+
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                raw_resp = resp.read().decode("utf-8", errors="replace")
+            with opener.open(req, timeout=self.timeout) as resp:
+                raw_resp = resp.read(_MAX_HTTP_RESPONSE_BYTES).decode("utf-8", errors="replace")
         except urllib.error.HTTPError as exc:
             detail = ""
             try:
-                detail = exc.read().decode("utf-8", errors="replace")
+                detail = exc.read(65_536).decode("utf-8", errors="replace")
             except OSError:
                 detail = str(exc)
             finally:
@@ -140,10 +192,12 @@ class ConversationClient:
                 f"{method} returned non-object JSON response"
             )
 
-        code = str(parsed.get("code", "")).lower()
+        code = str(parsed.get("code", "")).strip().lower()
         msg = str(parsed.get("message", ""))
         if code == "permission_denied" or _is_permission_denied_text(msg):
             raise PermissionDeniedError(f"{method} permission denied: {msg or code}")
+        if code and code != "ok":
+            raise ConversationServiceError(f"{method} returned error code {code!r}: {msg}")
 
         return parsed
 
@@ -187,6 +241,7 @@ class ConversationClient:
         """List conversations across up to max_pages pages."""
         results: list[dict[str, Any]] = []
         page_token: str | None = None
+        seen_tokens: set[str] = set()
 
         for _ in range(max(1, int(max_pages))):
             payload: dict[str, Any] = {
@@ -197,6 +252,7 @@ class ConversationClient:
                 payload["projectId"] = project_id
             if page_token:
                 payload["pageToken"] = page_token
+                seen_tokens.add(page_token)
 
             resp = self._call("ListConversations", payload)
             raw_items = resp.get("conversations", [])
@@ -207,7 +263,7 @@ class ConversationClient:
                     results.append(item)
 
             next_token = resp.get("nextPageToken")
-            if not isinstance(next_token, str) or not next_token or next_token == page_token:
+            if not isinstance(next_token, str) or not next_token or next_token in seen_tokens:
                 break
             page_token = next_token
 
@@ -322,7 +378,10 @@ def verify_destination_visibility(
             )
 
     transcript_path = conversation_transcript_path(app_data_dir, dest_id)
-    wait_budget = max(0.0, float(wait_transcript_sec))
+    wait_budget = min(
+        _validate_finite_float(wait_transcript_sec, "wait_transcript_sec", allow_zero=True),
+        MAX_WAIT_SECONDS,
+    )
     deadline = time.monotonic() + wait_budget
     transcript_exists = transcript_path.is_file()
     while not transcript_exists and time.monotonic() < deadline:
@@ -354,12 +413,17 @@ def _resolve_step_content(
     step: dict[str, Any],
     transcript_path: Path,
     full_contents: dict[int, str] | None,
+    needed_indices: set[int] | None = None,
 ) -> tuple[Any, dict[int, str] | None]:
     content = step.get("content")
     truncated = step.get("truncated_fields")
     if isinstance(truncated, list) and "content" in truncated:
         if full_contents is None:
-            full_contents = load_transcript_full_contents(transcript_path, strict=False)
+            full_contents = load_transcript_full_contents(
+                transcript_path,
+                strict=False,
+                step_indices=needed_indices,
+            )
         idx = step.get("step_index")
         if type(idx) is int and idx in full_contents:
             content = full_contents[idx]
@@ -370,7 +434,10 @@ def _iter_transcript_steps(transcript_path: Path) -> list[dict[str, Any]]:
     """Read valid JSON object steps from transcript_path, skipping incomplete trailing lines."""
     if not transcript_path.is_file():
         return []
-    raw_lines = transcript_path.read_text(encoding="utf-8", errors="replace").split("\n")
+    try:
+        raw_lines = transcript_path.read_text(encoding="utf-8", errors="replace").split("\n")
+    except OSError:
+        return []
     last_non_empty = -1
     for idx, line in enumerate(raw_lines):
         if line.strip():
@@ -392,16 +459,39 @@ def _iter_transcript_steps(transcript_path: Path) -> list[dict[str, Any]]:
     return steps
 
 
-def scan_destination_handshake(transcript_path: Path) -> dict[str, Any] | None:
+def _has_confirm_tool_call(calls: list[dict[str, Any]]) -> bool:
+    for call in calls:
+        if call.get("name") != "run_command":
+            continue
+        args = call.get("args")
+        cmd_line = args.get("CommandLine") if isinstance(args, dict) else None
+        if isinstance(cmd_line, str) and _CONFIRM_CMD_RE.search(cmd_line):
+            return True
+    return False
+
+
+def scan_destination_handshake(
+    transcript_path: Path,
+    *,
+    expected_handoff_id: str | None = None,
+) -> dict[str, Any] | None:
     """Scan PLANNER_RESPONSE markers and confirm tool JSON outputs, ignoring user/system steps."""
     target = Path(transcript_path)
     steps = _iter_transcript_steps(target)
     if not steps:
         return None
 
-    pending_tool_calls: list[dict[str, Any]] = []
+    needed_full_indices = {
+        s["step_index"]
+        for s in steps
+        if type(s.get("step_index")) is int
+        and isinstance(s.get("truncated_fields"), list)
+        and "content" in s["truncated_fields"]
+    }
+    confirm_pending_in_turn = False
     full_contents: dict[int, str] | None = None
     detected: dict[str, Any] | None = None
+    deterministic_failure: dict[str, Any] | None = None
 
     for step in steps:
         step_type = step.get("type")
@@ -409,23 +499,36 @@ def scan_destination_handshake(transcript_path: Path) -> dict[str, Any] | None:
 
         if upper_type in {"USER_INPUT", "SYSTEM_MESSAGE"}:
             if upper_type == "USER_INPUT":
-                pending_tool_calls = []
+                confirm_pending_in_turn = False
             continue
 
         if upper_type == "PLANNER_RESPONSE":
             raw_calls = step.get("tool_calls")
-            pending_tool_calls = (
+            calls = (
                 [c for c in raw_calls if isinstance(c, dict)]
                 if isinstance(raw_calls, list)
                 else []
             )
-            content, full_contents = _resolve_step_content(step, target, full_contents)
+            if _has_confirm_tool_call(calls):
+                confirm_pending_in_turn = True
+            # Skip premature text-marker scanning when the same planner step is still invoking tools.
+            if calls:
+                continue
+            content, full_contents = _resolve_step_content(
+                step, target, full_contents, needed_full_indices
+            )
             if isinstance(content, str) and content:
-                for line in content.splitlines():
+                for line in _strip_fenced_blocks(content).splitlines():
                     match = _MARKER_LINE_RE.match(line)
                     if match:
                         marker = match.group(1)
                         marker_status = _MARKER_TO_STATUS[marker]
+                        # Never let untrusted prose override a deterministic confirm failure.
+                        if (
+                            deterministic_failure is not None
+                            and marker_status == "verified"
+                        ):
+                            continue
                         preserve_perms = bool(
                             detected is not None
                             and marker_status == "verified"
@@ -441,29 +544,32 @@ def scan_destination_handshake(transcript_path: Path) -> dict[str, Any] | None:
                         }
             continue
 
-        if upper_type == "GENERIC" and pending_tool_calls:
-            call = pending_tool_calls.pop(0)
-            if call.get("name") != "run_command":
-                continue
-            args = call.get("args")
-            cmd_line = args.get("CommandLine") if isinstance(args, dict) else None
-            if not isinstance(cmd_line, str) or not _CONFIRM_CMD_RE.search(cmd_line):
-                continue
-
-            content, full_contents = _resolve_step_content(step, target, full_contents)
+        if upper_type == "GENERIC" and confirm_pending_in_turn:
+            content, full_contents = _resolve_step_content(
+                step, target, full_contents, needed_full_indices
+            )
             for obj in extract_tool_json_objects(content):
                 if obj.get("command") != "confirm":
                     continue
+                if expected_handoff_id is not None:
+                    obj_hid = obj.get("handoff_id")
+                    if not isinstance(obj_hid, str) or obj_hid.strip() != expected_handoff_id:
+                        continue
                 status = obj.get("status")
                 if isinstance(status, str) and status in HANDSHAKE_STATUSES:
                     perms_ok = bool(obj.get("permissions_verified", False)) and status == "verified"
-                    detected = {
+                    entry = {
                         "status": status,
                         "marker": HANDSHAKE_STATUS_TO_MARKER[status],
                         "source": "confirm",
                         "permissions_verified": perms_ok,
                         "step_index": step.get("step_index"),
                     }
+                    detected = entry
+                    if status in {"regression", "needs-compatible-permissions"}:
+                        deterministic_failure = entry
+                    elif status == "verified":
+                        deterministic_failure = None
 
     return detected
 
@@ -504,8 +610,14 @@ def await_handshake(
     state_path = handoff_state_path(data_dir, handoff_id)
     dest_transcript = conversation_transcript_path(app_data_dir, dest_id)
 
-    bounded_timeout = min(max(float(timeout_sec), 0.0), MAX_WAIT_SECONDS)
-    rpc_interval = max(float(poll_interval), 0.05)
+    bounded_timeout = min(
+        _validate_finite_float(timeout_sec, "timeout_sec", allow_zero=True),
+        MAX_WAIT_SECONDS,
+    )
+    rpc_interval = max(
+        _validate_finite_float(poll_interval, "poll_interval", allow_zero=False),
+        0.05,
+    )
 
     start = time.monotonic()
     deadline = start + bounded_timeout
@@ -543,7 +655,10 @@ def await_handshake(
         if sig is not None:
             if sig != last_transcript_sig:
                 last_transcript_sig = sig
-                cached_scan = scan_destination_handshake(dest_transcript)
+                cached_scan = scan_destination_handshake(
+                    dest_transcript,
+                    expected_handoff_id=handoff_id,
+                )
             if cached_scan is not None:
                 return (
                     str(cached_scan["status"]),

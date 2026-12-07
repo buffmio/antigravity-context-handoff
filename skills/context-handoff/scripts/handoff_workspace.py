@@ -35,53 +35,67 @@ def run_git(cwd: Path, git_args: list[str]) -> subprocess.CompletedProcess[str] 
 
 
 def hash_git_diff(repo_root: Path, *, unborn_head: bool) -> str | None:
-    """Stream-hash `git diff HEAD` (or `--cached` for unborn HEAD) with a strict deadline."""
+    """Stream-hash `git diff HEAD` (or `--cached` + worktree diff for unborn HEAD) with a strict deadline."""
     if not repo_root.is_dir():
         return None
-    diff_cmd = ["git", "diff", "--cached"] if unborn_head else ["git", "diff", "HEAD"]
-    try:
-        proc = subprocess.Popen(
-            diff_cmd,
-            cwd=str(repo_root),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-        )
-    except OSError:
-        return None
-
+    diff_cmds = (
+        [
+            ["git", "diff", "--cached", "--no-ext-diff", "--no-textconv"],
+            ["git", "diff", "--no-ext-diff", "--no-textconv"],
+        ]
+        if unborn_head
+        else [["git", "diff", "--no-ext-diff", "--no-textconv", "HEAD"]]
+    )
     hasher = hashlib.sha256()
-    assert proc.stdout is not None
     deadline = time.monotonic() + GIT_TIMEOUT_SEC
-    fd = proc.stdout.fileno()
-    try:
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise subprocess.TimeoutExpired(diff_cmd, GIT_TIMEOUT_SEC)
-            ready, _, _ = select.select([fd], [], [], remaining)
-            if not ready:
-                raise subprocess.TimeoutExpired(diff_cmd, GIT_TIMEOUT_SEC)
-            chunk = os.read(fd, 65_536)
-            if not chunk:
-                break
-            hasher.update(chunk)
-        wait_remaining = max(0.0, deadline - time.monotonic())
-        rc = proc.wait(timeout=wait_remaining)
-    except (OSError, subprocess.SubprocessError):
-        proc.kill()
-        proc.wait()
-        return None
-    finally:
-        proc.stdout.close()
 
-    return hasher.hexdigest() if rc == 0 else None
+    for idx, diff_cmd in enumerate(diff_cmds):
+        if idx > 0:
+            hasher.update(b"\x00WORKTREE_DIFF\x00")
+        try:
+            proc = subprocess.Popen(
+                diff_cmd,
+                cwd=str(repo_root),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            return None
+
+        assert proc.stdout is not None
+        fd = proc.stdout.fileno()
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(diff_cmd, GIT_TIMEOUT_SEC)
+                ready, _, _ = select.select([fd], [], [], remaining)
+                if not ready:
+                    raise subprocess.TimeoutExpired(diff_cmd, GIT_TIMEOUT_SEC)
+                chunk = os.read(fd, 65_536)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+            wait_remaining = max(0.0, deadline - time.monotonic())
+            rc = proc.wait(timeout=wait_remaining)
+        except (OSError, subprocess.SubprocessError):
+            proc.kill()
+            proc.wait()
+            return None
+        finally:
+            proc.stdout.close()
+
+        if rc != 0:
+            return None
+
+    return hasher.hexdigest()
 
 
 def hash_git_porcelain(repo_root: Path) -> str | None:
-    """Hash `git status --porcelain -z` plus bounded untracked file contents."""
+    """Hash `git status --porcelain -z -uall` plus bounded untracked file/symlink contents."""
     if not repo_root.is_dir():
         return None
-    proc = run_git(repo_root, ["status", "--porcelain", "-z"])
+    proc = run_git(repo_root, ["status", "--porcelain", "-z", "-uall"])
     if not proc or proc.returncode != 0:
         return None
     raw = proc.stdout
@@ -104,10 +118,15 @@ def hash_git_porcelain(repo_root: Path) -> str | None:
             continue
         if code != "??" or untracked_hashed >= MAX_UNTRACKED_FILES_HASHED:
             continue
-        candidate = (repo_root / rel_path)
+        candidate = repo_root / rel_path
         hasher.update(b"\x00UNTRACKED:" + rel_path.encode("utf-8", errors="replace") + b":")
         try:
-            if candidate.is_file() and not candidate.is_symlink():
+            if candidate.is_symlink():
+                hasher.update(
+                    b"symlink:" + os.readlink(candidate).encode("utf-8", errors="replace")
+                )
+                untracked_hashed += 1
+            elif candidate.is_file():
                 size = candidate.stat().st_size
                 if size <= MAX_UNTRACKED_FILE_BYTES:
                     hasher.update(candidate.read_bytes())
@@ -237,7 +256,7 @@ def detect_workspace_info(
                 if sym_proc and sym_proc.returncode == 0:
                     branch = sym_proc.stdout.strip()
 
-            st_proc = run_git(repo_root, ["status", "--porcelain"])
+            st_proc = run_git(repo_root, ["status", "--porcelain", "-uall"])
             if st_proc and st_proc.returncode == 0:
                 all_lines = [ln for ln in st_proc.stdout.splitlines() if ln.strip()]
                 dirty = bool(all_lines)
@@ -357,6 +376,15 @@ def _compare_tracked_repos(
                 mismatches.append(
                     f"tracked_repo_mismatch: {exp_path} {field} expected {exp_val!r}, got {obs.get(field)!r}"
                 )
+        if (
+            exp.get("workspace_kind") in {"primary git checkout", "linked worktree"}
+            and "head" in exp
+            and exp.get("head") is None
+            and obs.get("head") is not None
+        ):
+            mismatches.append(
+                f"tracked_repo_mismatch: {exp_path} head expected unborn HEAD (None), got {obs.get('head')!r}"
+            )
     return mismatches
 
 
@@ -439,7 +467,7 @@ def compare_workspace(
                 and (
                     expected_repo_root is None
                     or observed_ws.get("repo_root")
-                    == str(Path(expected_repo_root).resolve())
+                    == str(Path(expected_repo_root).expanduser().resolve())
                 )
             )
             if not subdir_ok:

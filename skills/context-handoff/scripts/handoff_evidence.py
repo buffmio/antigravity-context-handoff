@@ -13,6 +13,7 @@ if str(_SCRIPT_DIR) not in sys.path:
 
 from handoff_core import (  # noqa: E402
     ACCOUNTING_BASIS,
+    _FAILED_STEP_STATUSES,
     format_utc_z,
     is_compaction_drop,
     is_explicit_compaction_step,
@@ -138,6 +139,7 @@ class AntigravityTranscriptLedger:
         self.latest_context_tokens: int | None = None
         self.peak_context_tokens: int | None = None
         self.compactions: int = 0
+        self.rewind_count: int = 0
         self.pending_explicit_compaction: bool = False
         self.tool_calls: int = 0
         self.model: str | None = None
@@ -166,6 +168,7 @@ class AntigravityTranscriptLedger:
                     # misclassified as a lossy compaction drop.
                     self.pending_explicit_compaction = False
                     self.latest_context_tokens = None
+                    self.rewind_count += 1
                 elif step_index == self.last_step_index:
                     if upper_type == "PLANNER_RESPONSE" or explicit_compaction:
                         raise ValueError(
@@ -183,6 +186,23 @@ class AntigravityTranscriptLedger:
         if upper_type != "PLANNER_RESPONSE":
             return
 
+        uncached = _validate_optional_counter(step.get("input_tokens"), "input_tokens")
+        cached = _validate_optional_counter(
+            step.get("cache_read_tokens"), "cache_read_tokens"
+        )
+        output = _validate_optional_counter(step.get("output_tokens"), "output_tokens")
+
+        step_status = step.get("status")
+        is_failed_no_tokens = (
+            isinstance(step_status, str)
+            and step_status.strip().upper() in _FAILED_STEP_STATUSES
+            and uncached is None
+            and cached is None
+            and output is None
+        )
+        if is_failed_no_tokens:
+            return
+
         self.planner_steps += 1
 
         model = step.get("model")
@@ -197,12 +217,6 @@ class AntigravityTranscriptLedger:
                 if not isinstance(item, dict):
                     raise ValueError("Each tool_call entry must be a JSON object")
             self.tool_calls += len(raw_tool_calls)
-
-        uncached = _validate_optional_counter(step.get("input_tokens"), "input_tokens")
-        cached = _validate_optional_counter(
-            step.get("cache_read_tokens"), "cache_read_tokens"
-        )
-        output = _validate_optional_counter(step.get("output_tokens"), "output_tokens")
 
         if uncached is None:
             self.missing_input = True
@@ -262,6 +276,7 @@ class AntigravityTranscriptLedger:
             "latest_context_tokens": self.latest_context_tokens,
             "peak_context_tokens": self.peak_context_tokens,
             "compactions": self.compactions,
+            "rewind_count": self.rewind_count,
             "tool_calls": self.tool_calls,
             "model": self.model,
             "planner_steps": self.planner_steps,
@@ -308,6 +323,17 @@ def snapshot(
                 raise ValueError(f"Invalid step type: {step_type!r}")
             upper_type = step_type.strip().upper() if isinstance(step_type, str) else ""
 
+            ts_raw = (
+                step.get("timestamp")
+                if step.get("timestamp") is not None
+                else step.get("created_at")
+            )
+            step_dt = None
+            if ts_raw is not None:
+                if not isinstance(ts_raw, str):
+                    raise ValueError(f"Invalid timestamp at line {lineno}: {ts_raw!r}")
+                step_dt = parse_iso_utc(ts_raw)
+
             if "step_index" in step:
                 idx = _validate_non_negative_int(step["step_index"], "step_index")
                 if tail_last_step_index is not None:
@@ -321,22 +347,15 @@ def snapshot(
                             raise ValueError(
                                 f"duplicate token/compaction step index: {idx}"
                             )
+                        if cutoff_dt is not None and step_dt is not None and step_dt > cutoff_dt:
+                            past_cutoff = True
                         continue
                 tail_last_step_index = idx
 
-            ts_raw = (
-                step.get("timestamp")
-                if step.get("timestamp") is not None
-                else step.get("created_at")
-            )
-            if ts_raw is not None:
-                if not isinstance(ts_raw, str):
-                    raise ValueError(f"Invalid timestamp at line {lineno}: {ts_raw!r}")
-                step_dt = parse_iso_utc(ts_raw)
-                if cutoff_dt is not None and step_dt > cutoff_dt:
-                    past_cutoff = True
-                    continue
-            elif past_cutoff:
+            if cutoff_dt is not None and step_dt is not None and step_dt > cutoff_dt:
+                past_cutoff = True
+                continue
+            if past_cutoff:
                 continue
 
             ledger.observe_step(step)
@@ -367,7 +386,11 @@ def aggregate_usage(paths: list[str | Path]) -> tuple[dict[str, Any], int]:
         )
 
     for raw_path in paths:
-        resolved_candidate = Path(raw_path).expanduser().resolve()
+        try:
+            resolved_candidate = Path(raw_path).expanduser().resolve()
+        except (OSError, ValueError) as exc:
+            errors.append({"path": str(raw_path), "error": str(exc)})
+            continue
         if resolved_candidate in seen_paths:
             errors.append(
                 {
