@@ -5,16 +5,24 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-_SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "skills" / "context-handoff" / "scripts"
+_SCRIPTS_DIR = (
+    Path(__file__).resolve().parent.parent / "skills" / "context-handoff" / "scripts"
+)
+_CLI_PATH = _SCRIPTS_DIR / "handoff_cli.py"
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
 from handoff_core import (  # noqa: E402
+    is_burst_headroom_hit,
+    is_compaction_drop,
+    is_explicit_compaction_step,
+    load_plugin_config,
     locked_update_json,
     parse_iso_utc,
     read_json_safe,
@@ -25,11 +33,6 @@ from handoff_core import (  # noqa: E402
     session_state_path,
     sha256_text,
     utc_now_iso,
-)
-from handoff_evidence import (  # noqa: E402
-    COMPACTION_DROP_RATIO,
-    COMPACTION_MIN_PREV_TOKENS,
-    is_explicit_compaction_step,
 )
 
 SCHEMA_VERSION = 1
@@ -54,7 +57,6 @@ def _default_state(now_iso: str) -> dict[str, Any]:
         "byte_offset": 0,
         "last_step_index": None,
         "last_context_tokens": None,
-        "peak_context_tokens": None,
         "compactions": 0,
         "pending_explicit_compaction": False,
         "last_notified_compactions": 0,
@@ -81,23 +83,6 @@ def _normalize_state(raw: Any, now_iso: str) -> tuple[dict[str, Any], bool]:
     raw_model = raw.get("model")
     model = raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else None
 
-    raw_window = _non_neg_int(raw.get("context_window"))
-    context_window = raw_window if raw_window is not None and raw_window > 0 else None
-
-    raw_source = raw.get("window_source")
-    window_source = (
-        raw_source.strip()
-        if isinstance(raw_source, str) and raw_source.strip()
-        else "unknown"
-    )
-
-    raw_ratio = raw.get("context_ratio")
-    context_ratio = (
-        float(raw_ratio)
-        if isinstance(raw_ratio, (int, float)) and not isinstance(raw_ratio, bool)
-        else None
-    )
-
     raw_notified_ratio = raw.get("last_notified_ratio")
     last_notified_ratio = (
         float(raw_notified_ratio)
@@ -119,7 +104,11 @@ def _normalize_state(raw: Any, now_iso: str) -> tuple[dict[str, Any], bool]:
             val = _non_neg_int(item)
             if val is not None and val > 0:
                 recent_deltas.append(val)
-    recent_max_delta = max(recent_deltas) if recent_deltas else (_non_neg_int(raw.get("recent_max_delta")) or 0)
+    recent_max_delta = (
+        max(recent_deltas)
+        if recent_deltas
+        else (_non_neg_int(raw.get("recent_max_delta")) or 0)
+    )
 
     raw_reason = raw.get("last_trigger_reason")
     last_trigger_reason = (
@@ -133,7 +122,6 @@ def _normalize_state(raw: Any, now_iso: str) -> tuple[dict[str, Any], bool]:
         "byte_offset": _non_neg_int(raw.get("byte_offset")) or 0,
         "last_step_index": _non_neg_int(raw.get("last_step_index")),
         "last_context_tokens": _non_neg_int(raw.get("last_context_tokens")),
-        "peak_context_tokens": _non_neg_int(raw.get("peak_context_tokens")),
         "compactions": _non_neg_int(raw.get("compactions")) or 0,
         "pending_explicit_compaction": raw.get("pending_explicit_compaction") is True,
         "last_notified_compactions": _non_neg_int(raw.get("last_notified_compactions")) or 0,
@@ -145,9 +133,9 @@ def _normalize_state(raw: Any, now_iso: str) -> tuple[dict[str, Any], bool]:
         "turns_since_notice": _non_neg_int(raw.get("turns_since_notice")) or 0,
         "last_user_input_hash": last_hash,
         "model": model,
-        "context_window": context_window,
-        "window_source": window_source,
-        "context_ratio": context_ratio,
+        "context_window": None,
+        "window_source": "unknown",
+        "context_ratio": None,
         "last_trigger_reason": last_trigger_reason,
         "updated_at": now_iso,
     }, True
@@ -212,7 +200,6 @@ def _tail_transcript(transcript_path: Path, state: dict[str, Any]) -> None:
 
     last_nl = chunk.rfind(b"\n")
     if last_nl == -1:
-        # Incomplete trailing line without a newline: leave byte_offset unchanged.
         return
 
     complete_bytes = chunk[: last_nl + 1]
@@ -263,11 +250,7 @@ def _tail_transcript(transcript_path: Path, state: dict[str, Any]) -> None:
         if state.get("pending_explicit_compaction"):
             state["pending_explicit_compaction"] = False
             compacted_this_step = True
-        elif (
-            prev_tokens is not None
-            and prev_tokens >= COMPACTION_MIN_PREV_TOKENS
-            and ctx_tokens <= int(prev_tokens * COMPACTION_DROP_RATIO)
-        ):
+        elif is_compaction_drop(prev_tokens, ctx_tokens):
             state["compactions"] += 1
             compacted_this_step = True
 
@@ -284,9 +267,6 @@ def _tail_transcript(transcript_path: Path, state: dict[str, Any]) -> None:
             state["recent_max_delta"] = max(deltas)
 
         state["last_context_tokens"] = ctx_tokens
-        peak = state["peak_context_tokens"]
-        if peak is None or ctx_tokens > peak:
-            state["peak_context_tokens"] = ctx_tokens
 
 
 def _compute_level_and_reason(
@@ -307,62 +287,43 @@ def _compute_level_and_reason(
         return 2, "compaction_loss"
     if ratio is not None and ratio >= l2_ratio:
         return 2, "ratio_l2"
-    if (
-        window is not None
-        and window > 0
-        and tokens is not None
-        and recent_max_delta > 0
-        and (tokens + recent_max_delta) >= int(window * burst_l2_ratio)
-    ):
+    if is_burst_headroom_hit(tokens, window, recent_max_delta, burst_l2_ratio):
         return 2, "burst_headroom_l2"
     if ratio is not None and ratio >= l1_ratio:
         return 1, "ratio_l1"
     return 0, None
 
 
-def _build_notification(level: int, reason: str | None, state: dict[str, Any]) -> dict[str, Any]:
+def _assess_command(conv_id: str) -> str:
+    return (
+        f"python3 {shlex.quote(str(_CLI_PATH))} assess "
+        f"--from-state --conversation-id {shlex.quote(conv_id)}"
+    )
+
+
+def _format_system_message(
+    header: str,
+    state: dict[str, Any],
+    guidance: str,
+    *,
+    include_delta_compactions: bool = False,
+) -> dict[str, Any]:
     tokens = state["last_context_tokens"]
     window = state["context_window"]
     ratio = state["context_ratio"]
-    compactions = state["compactions"]
-    recent_max_delta = state["recent_max_delta"]
-    window_source = state.get("window_source") or "unknown"
-    reason_str = reason or "unknown"
 
     tokens_str = str(tokens) if tokens is not None else "unknown"
     window_str = str(window) if window is not None else "unknown"
     ratio_str = f"{ratio * 100:.1f}%" if ratio is not None else "unknown"
 
-    if level >= 2 and reason == "compaction_loss":
-        guidance = (
-            "Lossy compaction already occurred; earlier raw details may be lost. "
-            "ACTION: Surface a concise, prominent warning to the user in their reply language "
-            "with current usage/compactions, finish only the minimal safe step, verify on-disk "
-            "state, mark unverified recollections as UNVERIFIED, run context-handoff "
-            "(handoff_cli.py assess --from-state), and ask whether to hand off now."
-        )
-    elif level >= 2:
-        guidance = (
-            "Approaching lossy compaction cliff. "
-            "ACTION: Surface a concise, prominent warning to the user in their reply language "
-            "with current usage/growth, finish only the minimal safe step, run context-handoff "
-            "(handoff_cli.py assess --from-state), and ask whether to hand off now before "
-            "compaction occurs (or proceed if standing authorization exists)."
-        )
-    else:
-        guidance = (
-            "Approaching pre-compaction handoff zone. "
-            "ACTION: Answer the user normally, then add one concise sentence at the end noting "
-            "current context usage and offering a lossless context-handoff at the next safe boundary."
+    metrics = f"context_tokens={tokens_str}, context_window={window_str}, ratio={ratio_str}"
+    if include_delta_compactions:
+        metrics += (
+            f", recent_max_delta={state['recent_max_delta']}, "
+            f"compactions={state['compactions']}"
         )
 
-    sys_text = (
-        f"CONTEXT HANDOFF HEALTH CHECK [L{level}] "
-        f"(reason={reason_str}, window_source={window_source}): "
-        f"context_tokens={tokens_str}, context_window={window_str}, "
-        f"ratio={ratio_str}, recent_max_delta={recent_max_delta}, "
-        f"compactions={compactions}. {guidance}"
-    )
+    sys_text = f"{header}: {metrics}. {guidance}"
     if len(sys_text) > MAX_SYSTEM_MESSAGE_CHARS:
         sys_text = sys_text[: MAX_SYSTEM_MESSAGE_CHARS - 3] + "..."
 
@@ -370,38 +331,75 @@ def _build_notification(level: int, reason: str | None, state: dict[str, Any]) -
     return {"injectSteps": [{"systemMessage": {"systemMessage": sys_text}}]}
 
 
-def _build_quality_check_notification(state: dict[str, Any], qc_tokens: int) -> dict[str, Any]:
-    tokens = state["last_context_tokens"]
-    window = state["context_window"]
-    ratio = state["context_ratio"]
+def _build_notification(
+    level: int,
+    reason: str | None,
+    state: dict[str, Any],
+    conv_id: str,
+) -> dict[str, Any]:
     window_source = state.get("window_source") or "unknown"
+    reason_str = reason or "unknown"
+    assess_cmd = _assess_command(conv_id)
 
-    tokens_str = str(tokens) if tokens is not None else "unknown"
-    window_str = str(window) if window is not None else "unknown"
-    ratio_str = f"{ratio * 100:.1f}%" if ratio is not None else "unknown"
+    if level >= 2 and reason == "compaction_loss":
+        guidance = (
+            "Lossy compaction occurred; earlier raw details may be lost. "
+            "ACTION: Warn the user in their reply language, verify on-disk state, mark unverified "
+            f"recollections as UNVERIFIED, run `{assess_cmd}`, and offer a handoff now."
+        )
+    elif level >= 2:
+        guidance = (
+            "Approaching lossy compaction cliff. "
+            "ACTION: Warn the user in their reply language with current usage, finish only the "
+            f"minimal safe step, run `{assess_cmd}`, and ask whether to hand off now "
+            "(or proceed if standing authorization exists)."
+        )
+    else:
+        guidance = (
+            "Approaching pre-compaction handoff zone. "
+            "ACTION: Answer normally, then add one concise sentence noting context usage and "
+            "offering a lossless context-handoff at the next safe boundary."
+        )
 
+    header = (
+        f"CONTEXT HANDOFF HEALTH CHECK [L{level}] "
+        f"(reason={reason_str}, window_source={window_source})"
+    )
+    return _format_system_message(
+        header,
+        state,
+        guidance,
+        include_delta_compactions=True,
+    )
+
+
+def _build_quality_check_notification(
+    state: dict[str, Any],
+    qc_tokens: int,
+    conv_id: str,
+) -> dict[str, Any]:
+    window_source = state.get("window_source") or "unknown"
+    assess_cmd = _assess_command(conv_id)
     guidance = (
         "Long context quality self-check (one-shot). "
-        "ACTION: Silently assess whether stale exploration noise, phase transition, or attention drift "
-        "(repeating failed attempts, forgetting constraints, conflating VERIFIED/UNVERIFIED, or needlessly re-reading files) "
-        "is present. If context is still clean, stay silent and answer normally. "
-        "Otherwise run handoff_cli.py assess --from-state --degradation-signals <n> and add one concise sentence "
-        "offering a clean context-handoff."
+        "ACTION: Silently check for stale exploration noise, phase transition, or drift "
+        "(repeating failures, forgetting constraints, conflating VERIFIED/UNVERIFIED). "
+        "If clean, stay silent. Otherwise run "
+        f"`{assess_cmd} --degradation-signals <n>` and offer a clean context-handoff."
     )
-    sys_text = (
-        f"CONTEXT HANDOFF QUALITY CHECK "
-        f"(reason=quality_check_tokens, threshold={qc_tokens}, window_source={window_source}): "
-        f"context_tokens={tokens_str}, context_window={window_str}, ratio={ratio_str}. {guidance}"
+    header = (
+        "CONTEXT HANDOFF QUALITY CHECK "
+        f"(reason=quality_check_tokens, threshold={qc_tokens}, window_source={window_source})"
     )
-    if len(sys_text) > MAX_SYSTEM_MESSAGE_CHARS:
-        sys_text = sys_text[: MAX_SYSTEM_MESSAGE_CHARS - 3] + "..."
-
-    return {"injectSteps": [{"systemMessage": {"systemMessage": sys_text}}]}
+    return _format_system_message(header, state, guidance)
 
 
-def _refresh_window_and_ratio(state: dict[str, Any], data_dir: Path) -> float | None:
+def _refresh_window_and_ratio(
+    state: dict[str, Any],
+    cfg: dict[str, Any],
+) -> float | None:
     """Update state's context_window, window_source, and context_ratio."""
-    ctx_window, window_source = resolve_context_window(state["model"], data_dir=data_dir)
+    ctx_window, window_source = resolve_context_window(state["model"], cfg=cfg)
     state["context_window"] = ctx_window
     state["window_source"] = window_source
     ctx_tokens = state["last_context_tokens"]
@@ -416,6 +414,7 @@ def _refresh_window_and_ratio(state: dict[str, Any], data_dir: Path) -> float | 
 
 def _handle_session_start(payload: dict[str, Any], conv_id: str) -> dict[str, Any]:
     data_dir = resolve_plugin_data_dir()
+    cfg = load_plugin_config(data_dir)
     state_path = session_state_path(data_dir, conv_id)
     now_dt = datetime.now(timezone.utc)
     now_iso = now_dt.isoformat().replace("+00:00", "Z")
@@ -425,7 +424,7 @@ def _handle_session_start(payload: dict[str, Any], conv_id: str) -> dict[str, An
         state, _ = _normalize_state(current, now_iso)
         if state["model"] is None and isinstance(model_name, str) and model_name.strip():
             state["model"] = model_name.strip()
-        _refresh_window_and_ratio(state, data_dir)
+        _refresh_window_and_ratio(state, cfg)
         return state
 
     locked_update_json(state_path, _init_state)
@@ -435,6 +434,7 @@ def _handle_session_start(payload: dict[str, Any], conv_id: str) -> dict[str, An
 
 def _handle_pre_invocation(payload: dict[str, Any], conv_id: str) -> dict[str, Any]:
     data_dir = resolve_plugin_data_dir()
+    cfg = load_plugin_config(data_dir)
     state_path = session_state_path(data_dir, conv_id)
     now_iso = utc_now_iso()
 
@@ -453,7 +453,7 @@ def _handle_pre_invocation(payload: dict[str, Any], conv_id: str) -> dict[str, A
     def _update_state(current: dict[str, Any]) -> dict[str, Any]:
         state, has_existing_state = _normalize_state(current, now_iso)
         prev_hash = state["last_user_input_hash"]
-        # Antigravity PreInvocation invocationNum is 0-indexed (0 = first call of a user turn; >=1 = tool continuation).
+        # Antigravity PreInvocation invocationNum is 0-indexed (0 = first call of a user turn).
         is_new_turn = has_existing_state and (
             invocation_num == 0
             or (bool(input_hash) and input_hash != prev_hash)
@@ -465,8 +465,8 @@ def _handle_pre_invocation(payload: dict[str, Any], conv_id: str) -> dict[str, A
         if isinstance(transcript_raw, str) and transcript_raw.strip():
             _tail_transcript(Path(transcript_raw).expanduser(), state)
 
-        _refresh_window_and_ratio(state, data_dir)
-        thresholds = resolve_monitoring_thresholds(data_dir)
+        _refresh_window_and_ratio(state, cfg)
+        thresholds = resolve_monitoring_thresholds(cfg=cfg)
 
         level, reason = _compute_level_and_reason(state, thresholds)
         prev_level = state["last_level"]
@@ -475,7 +475,6 @@ def _handle_pre_invocation(payload: dict[str, Any], conv_id: str) -> dict[str, A
         qc_threshold: int | None = None
 
         if level > prev_level:
-            # Upward transition: notify once for L1, or immediately for L2.
             should_notify = True
             state["last_level"] = level
             state["quality_check_emitted"] = True
@@ -500,7 +499,6 @@ def _handle_pre_invocation(payload: dict[str, Any], conv_id: str) -> dict[str, A
                 else REMINDER_TURN_INTERVAL
             )
             if state["compactions"] > state["last_notified_compactions"] or ratio_jumped:
-                # Immediately re-alert on each new lossy compaction or >=5% jump in high-pressure L2.
                 should_notify = True
                 state["turns_since_notice"] = 0
             elif is_new_turn:
@@ -509,14 +507,13 @@ def _handle_pre_invocation(payload: dict[str, Any], conv_id: str) -> dict[str, A
                     should_notify = True
                     state["turns_since_notice"] = 0
         elif level == 1:
-            # L1 notifies once on crossing and stays silent thereafter.
             state["last_level"] = 1
             state["quality_check_emitted"] = True
         else:
             state["last_level"] = 0
             state["turns_since_notice"] = 0
             if not state["quality_check_emitted"]:
-                qc_threshold = resolve_quality_check_tokens(data_dir)
+                qc_threshold = resolve_quality_check_tokens(cfg=cfg)
                 cur_tokens = state["last_context_tokens"]
                 if (
                     qc_threshold is not None
@@ -537,9 +534,11 @@ def _handle_pre_invocation(payload: dict[str, Any], conv_id: str) -> dict[str, A
         state["updated_at"] = now_iso
 
         if should_notify:
-            response_holder[0] = _build_notification(level, reason, state)
+            response_holder[0] = _build_notification(level, reason, state, conv_id)
         elif should_quality_check and qc_threshold is not None:
-            response_holder[0] = _build_quality_check_notification(state, qc_threshold)
+            response_holder[0] = _build_quality_check_notification(
+                state, qc_threshold, conv_id
+            )
         else:
             response_holder[0] = {}
         return state

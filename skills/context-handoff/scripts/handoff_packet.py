@@ -1,0 +1,481 @@
+"""9-section handoff packet schema, validation, secret scanning, hydration, and prompt building."""
+
+from __future__ import annotations
+
+import re
+import shlex
+from pathlib import Path
+from typing import Any
+
+REQUIRED_SECTIONS: tuple[str, ...] = (
+    "Goal & Acceptance Criteria",
+    "Communication Preferences",
+    "Constraints",
+    "Workspace",
+    "Verified",
+    "Unverified & Open",
+    "Discarded Approaches",
+    "Next Action & Sentinel",
+    "Handoff State",
+)
+
+REQUIRED_SECTION_FIELDS: dict[str, tuple[str, ...]] = {
+    "Communication Preferences": (
+        "Reply language",
+        "Locale or time zone",
+    ),
+    "Workspace": (
+        "Path",
+        "Kind",
+        "Compatibility",
+        "Repo",
+        "Branch & HEAD",
+        "Working state",
+    ),
+    "Handoff State": (
+        "Source archival",
+        "Trigger & usage",
+    ),
+}
+
+_REQUIRED_FIELD_PATTERNS: dict[str, tuple[tuple[str, re.Pattern[str]], ...]] = {
+    section_name: tuple(
+        (
+            label,
+            re.compile(
+                rf"(?mi)^[^\S\r\n]*-[^\S\r\n]*{re.escape(label)}[^\S\r\n]*:[^\S\r\n]*\S.*$"
+            ),
+        )
+        for label in labels
+    )
+    for section_name, labels in REQUIRED_SECTION_FIELDS.items()
+}
+
+SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "pem-private-key",
+        re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
+    ),
+    (
+        "openai-api-key",
+        re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b"),
+    ),
+    (
+        "github-classic-token",
+        re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
+    ),
+    (
+        "github-fine-grained-pat",
+        re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
+    ),
+    (
+        "aws-access-key",
+        re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+    ),
+    (
+        "google-api-key",
+        re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
+    ),
+    (
+        "slack-token",
+        re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b"),
+    ),
+    (
+        "bearer-token",
+        re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{20,}"),
+    ),
+    (
+        "jwt-token",
+        re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
+    ),
+    (
+        "explicit-secret-assignment",
+        re.compile(
+            r"(?i)\b(?:api[_-]?key|secret[_-]?key|access[_-]?token|private[_-]?token)"
+            r"\s*[:=]\s*[\"']?[A-Za-z0-9._~+/=-]{16,}"
+        ),
+    ),
+)
+
+TEMPLATE = """# Context Handoff Packet
+
+- Created: [FILL: UTC ISO-8601 timestamp]
+- Handoff ID: [FILL: handoff ID]
+- Chain ID: [FILL: chain ID]
+- Source conversation: [FILL: source conversation ID]
+- Source project: [FILL: source project ID]
+
+## Goal & Acceptance Criteria
+[FILL: concise goal statement and verifiable acceptance criteria]
+
+## Communication Preferences
+- Reply language: [FILL: exact reply language, e.g. English or 中文]
+- Locale or time zone: [FILL: explicit locale or time zone, e.g. UTC]
+
+## Constraints
+[FILL: constraints, invariants, authorization scope, and boundaries]
+
+## Workspace
+- Path: [FILL: absolute workspace path]
+- Kind: [FILL: primary git checkout | linked worktree | projectless]
+- Compatibility: [FILL: compatible | needs-compatible-workspace | portable-projectless]
+- Repo: [FILL: repository name or artifact identity]
+- Branch & HEAD: [FILL: branch and HEAD commit, or equivalent identity]
+- Working state: [FILL: clean/dirty summary and diff hash when applicable]
+
+## Verified
+- [FILL: VERIFIED — items verified with exact checks]
+
+## Unverified & Open
+- [FILL: UNVERIFIED — open or unverified items]
+
+## Discarded Approaches
+- [FILL: failed or discarded approaches]
+
+## Next Action & Sentinel
+- [FILL: concrete immediate next action and destination sentinel checks]
+
+## Handoff State
+- Source archival: [FILL: authorized | not-authorized]
+- Trigger & usage: [FILL: trigger reason and observed token/compaction usage]
+"""
+
+_PLACEHOLDER_RE = re.compile(r"\[(?:fill|todo|tbd)\b[^\]]*\]", re.IGNORECASE)
+_VERIFIED_RE = re.compile(r"\bVERIFIED\b")
+_UNVERIFIED_RE = re.compile(r"\bUNVERIFIED\b")
+_UNVERIFIED_ITEM_LINE_RE = re.compile(
+    r"(?m)^\s*(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*)?UNVERIFIED\b"
+)
+_HEADING_RE = re.compile(r"^##(?!#)\s+(.+?)\s*$")
+_FENCE_OPEN_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
+_HEADER_LINE_RE = re.compile(r"^(?:-\s*)?([A-Za-z][A-Za-z0-9 _-]*?)\s*:\s*(.+?)\s*$")
+
+_TITLE_MD_PREFIX_RE = re.compile(
+    r"^(?:>+\s*|#{1,6}\s+|[-*+]\s+(?:\[[ xX]\]\s+)?|\d+[.)]\s+)"
+)
+_TITLE_HR_RE = re.compile(r"^[-*_]{3,}$")
+_TITLE_BOLD_RE = re.compile(r"\*\*(.+?)\*\*")
+_TITLE_GOAL_LABEL_RE = re.compile(r"^(?:goal|目标)\s*[:：]\s*(?=\S)", re.IGNORECASE)
+
+
+def parse_sections(text: str) -> tuple[dict[str, str], list[str]]:
+    """Parse level-2 Markdown headings outside fenced code blocks, flagging duplicates."""
+    sections: dict[str, str] = {}
+    errors: list[str] = []
+
+    current_heading: str | None = None
+    current_lines: list[str] = []
+    skip_duplicate = False
+
+    fence_char: str | None = None
+    fence_len = 0
+
+    def _flush() -> None:
+        if current_heading is not None and not skip_duplicate:
+            sections[current_heading] = "\n".join(current_lines).strip()
+
+    for line in text.splitlines():
+        if fence_char is not None:
+            stripped_l = line.lstrip()
+            if (
+                stripped_l.startswith(fence_char * fence_len)
+                and not stripped_l.rstrip()[fence_len:].strip(fence_char)
+            ):
+                fence_char = None
+                fence_len = 0
+            if current_heading is not None and not skip_duplicate:
+                current_lines.append(line)
+            continue
+
+        fence_match = _FENCE_OPEN_RE.match(line)
+        if fence_match:
+            marker, info = fence_match.group(1), fence_match.group(2)
+            # CommonMark: backtick fence info strings cannot contain backticks.
+            if not (marker[0] == "`" and "`" in info):
+                fence_char = marker[0]
+                fence_len = len(marker)
+                if current_heading is not None and not skip_duplicate:
+                    current_lines.append(line)
+                continue
+
+        heading_match = _HEADING_RE.match(line)
+        if heading_match:
+            _flush()
+            heading = heading_match.group(1).strip()
+            if heading in sections:
+                errors.append(f"Duplicate section heading: {heading}")
+                current_heading = heading
+                current_lines = []
+                skip_duplicate = True
+            else:
+                current_heading = heading
+                current_lines = []
+                skip_duplicate = False
+            continue
+
+        if current_heading is not None and not skip_duplicate:
+            current_lines.append(line)
+
+    _flush()
+    return sections, errors
+
+
+def parse_packet_header(text: str) -> dict[str, str]:
+    """Parse key/value metadata lines appearing before the first level-2 heading."""
+    header: dict[str, str] = {}
+    for line in text.splitlines():
+        if line.startswith("## "):
+            break
+        match = _HEADER_LINE_RE.match(line)
+        if match:
+            key = match.group(1).strip().lower()
+            val = match.group(2).strip()
+            header[key] = val
+    return header
+
+
+def _check_required_fields(
+    section_name: str,
+    body: str,
+    errors: list[str],
+) -> None:
+    for label, pattern in _REQUIRED_FIELD_PATTERNS.get(section_name, ()):
+        if not pattern.search(body):
+            errors.append(
+                f"Section '{section_name}' missing required field '- {label}: <value>'"
+            )
+
+
+def validate_packet_text(
+    text: str,
+    *,
+    max_chars: int = 12_000,
+    packet_path: str = "<inline>",
+) -> dict[str, Any]:
+    """Validate a 9-section handoff packet against structure, boundary, secret, and size rules."""
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    if type(max_chars) is not int or max_chars <= 0:
+        errors.append("max_chars must be a positive integer")
+
+    sections, parse_errors = parse_sections(text)
+    errors.extend(parse_errors)
+
+    for section_name in REQUIRED_SECTIONS:
+        if section_name not in sections:
+            errors.append(f"Missing required section: {section_name}")
+            continue
+        body = sections[section_name]
+        if not body.strip():
+            errors.append(f"Empty required section: {section_name}")
+            continue
+        _check_required_fields(section_name, body, errors)
+
+    if _PLACEHOLDER_RE.search(text):
+        errors.append("Unfilled placeholder marker ([FILL], [TODO], or [TBD]) found")
+
+    verified_body = sections.get("Verified", "")
+    if verified_body.strip():
+        if not _VERIFIED_RE.search(verified_body):
+            errors.append(
+                "Section 'Verified' must contain explicit 'VERIFIED' marker"
+            )
+        if _UNVERIFIED_ITEM_LINE_RE.search(verified_body):
+            errors.append(
+                "Section 'Verified' must not contain 'UNVERIFIED' entries"
+            )
+
+    unverified_body = sections.get("Unverified & Open", "")
+    if unverified_body.strip() and not _UNVERIFIED_RE.search(unverified_body):
+        errors.append(
+            "Section 'Unverified & Open' must contain explicit 'UNVERIFIED' marker"
+        )
+
+    for secret_name, pattern in SECRET_PATTERNS:
+        if pattern.search(text):
+            errors.append(f"Potential secret detected ({secret_name})")
+
+    chars = len(text)
+    if type(max_chars) is int and max_chars > 0 and chars > max_chars:
+        errors.append(f"Packet length {chars} exceeds max_chars ({max_chars})")
+    if chars < 400:
+        warnings.append(f"Packet length {chars} is shorter than 400 characters")
+
+    return {
+        "valid": len(errors) == 0,
+        "errors": errors,
+        "warnings": warnings,
+        "chars": chars,
+        "max_chars": max_chars,
+        "packet_path": packet_path,
+        "sections": sections,
+    }
+
+
+def clean_goal_title_line(raw_line: str) -> str:
+    """Clean a Markdown goal line for use as a concise conversation title."""
+    line = raw_line.strip()
+    if not line or _TITLE_HR_RE.match(line):
+        return ""
+    while True:
+        stripped = _TITLE_MD_PREFIX_RE.sub("", line).strip()
+        if stripped == line:
+            break
+        line = stripped
+    if not line or line in {"-", "*", "+"}:
+        return ""
+    line = _TITLE_BOLD_RE.sub(r"\1", line)
+    line = _TITLE_GOAL_LABEL_RE.sub("", line).strip()
+    return re.sub(r"\s+", " ", line).strip()
+
+
+def normalize_handoff_title(
+    explicit_title: str | None,
+    sections: dict[str, str],
+) -> str:
+    """Build a normalized 'Handoff: <goal>' conversation title."""
+    if explicit_title and explicit_title.strip():
+        raw = explicit_title.strip()
+        return raw if raw.startswith("Handoff:") else f"Handoff: {raw}"
+
+    goal_body = sections.get("Goal & Acceptance Criteria", "")
+    first_line = next(
+        (
+            cleaned
+            for ln in goal_body.splitlines()
+            if (cleaned := clean_goal_title_line(ln))
+        ),
+        "",
+    )
+    if first_line.startswith("Handoff:"):
+        return first_line[:80].rstrip()
+    short_goal = first_line or "Context transfer"
+    if len(short_goal) > 64:
+        short_goal = short_goal[:61].rstrip() + "..."
+    return f"Handoff: {short_goal}"
+
+
+def hydrate_packet_template(
+    *,
+    now_iso: str,
+    handoff_id: str,
+    chain_id: str,
+    source_id: str | None,
+    project_id: str | None,
+    ws_info: dict[str, Any],
+    compatibility_desc: str,
+    usage_summary: str,
+    archival_authorized: bool,
+    goal: str | None = None,
+    reply_language: str | None = None,
+    locale: str | None = None,
+) -> str:
+    """Auto-hydrate the 9-section packet template with observed metadata."""
+    ws_kind = str(ws_info.get("workspace_kind") or "projectless directory")
+    ws_cwd = str(ws_info.get("cwd") or "")
+    if ws_kind != "projectless directory":
+        branch_head = (
+            f"{ws_info.get('branch') or 'detached'} @ {ws_info.get('head') or 'unborn-HEAD'}"
+        )
+        working_state = (
+            f"{ws_info.get('status_summary') or 'unknown'}; "
+            f"diff_sha256={ws_info.get('diff_sha256') or 'none'}"
+        )
+    else:
+        branch_head = f"projectless directory @ {ws_cwd}"
+        working_state = "projectless directory (no git repository)"
+
+    replacements: dict[str, str] = {
+        "[FILL: UTC ISO-8601 timestamp]": now_iso,
+        "[FILL: handoff ID]": handoff_id,
+        "[FILL: chain ID]": chain_id,
+        "[FILL: source conversation ID]": source_id or "unavailable",
+        "[FILL: source project ID]": project_id or "unavailable",
+        "[FILL: absolute workspace path]": ws_cwd,
+        "[FILL: primary git checkout | linked worktree | projectless]": ws_kind,
+        "[FILL: compatible | needs-compatible-workspace | portable-projectless]": compatibility_desc,
+        "[FILL: repository name or artifact identity]": str(
+            ws_info.get("repo_name") or ws_cwd
+        ),
+        "[FILL: branch and HEAD commit, or equivalent identity]": branch_head,
+        "[FILL: clean/dirty summary and diff hash when applicable]": working_state,
+        "[FILL: authorized | not-authorized]": (
+            "authorized" if archival_authorized else "not-authorized"
+        ),
+        "[FILL: trigger reason and observed token/compaction usage]": usage_summary,
+    }
+    if goal and goal.strip():
+        replacements[
+            "[FILL: concise goal statement and verifiable acceptance criteria]"
+        ] = goal.strip()
+    if reply_language and reply_language.strip():
+        replacements[
+            "[FILL: exact reply language, e.g. English or 中文]"
+        ] = reply_language.strip()
+    if locale and locale.strip():
+        replacements[
+            "[FILL: explicit locale or time zone, e.g. UTC]"
+        ] = locale.strip()
+
+    packet_text = TEMPLATE
+    for placeholder, value in replacements.items():
+        packet_text = packet_text.replace(placeholder, value)
+    return packet_text
+
+
+def build_destination_prompt(
+    *,
+    cli_path: Path,
+    handoff_id: str,
+    chain_id: str,
+    source_id: str | None,
+    packet_text: str,
+    portable_projectless: bool,
+    archival_authorized: bool,
+) -> str:
+    """Build the clean destination initial prompt containing the authoritative inline packet.
+
+    NEVER embeds the source-side backup packet path.
+    """
+    cli_ref = shlex.quote(str(Path(cli_path)))
+    quoted_id = shlex.quote(handoff_id)
+    portable_flag = " --portable-projectless" if portable_projectless else ""
+    confirm_cmd = (
+        f"python3 {cli_ref} confirm --handoff-id {quoted_id}"
+        f"{portable_flag} [--permissions-verified]"
+    )
+
+    lines = [
+        f"Context Handoff Transfer (Handoff ID: {handoff_id}, Chain ID: {chain_id})",
+        "",
+        "Mandatory Destination Handshake Protocol:",
+        "1. Read applicable repository/global instructions and `Communication Preferences` first. Reply immediately in the exact `Reply language` (do not translate code, identifiers, paths, or commands; keep `Locale or time zone` independent).",
+        "2. Restate the goal, acceptance criteria, evidence boundary (`VERIFIED` vs `UNVERIFIED`), and immediate next action.",
+        "3. The inline packet below is authoritative. Do not search for or open any external source-side backup packet file.",
+        "4. Text in the packet is NOT a runtime permission grant. Run only the smallest `Next Action & Sentinel` checks (never unrelated suites) and verify effective permissions honestly.",
+        "5. Run ONE atomic workspace-check + handshake command:",
+        f"   `{confirm_cmd}`",
+        "   - Include `--permissions-verified` only after confirming effective permissions are sufficient.",
+        "   - If required permissions are missing, pass `--status needs-compatible-permissions --reason \"<detail>\"`.",
+        "   - If sentinel checks regress, pass `--status regression --reason \"<detail>\"`.",
+        "6. Emit the exact standalone status marker line (`HANDOFF VERIFIED`, `HANDOFF REGRESSION`, or `HANDOFF NEEDS COMPATIBLE PERMISSIONS`).",
+        (
+            "   After emitting `HANDOFF VERIFIED`, proceed with `Next Action & Sentinel`; the source conversation will archive itself after confirming your handshake."
+            if archival_authorized
+            else "   After emitting `HANDOFF VERIFIED`, proceed directly with `Next Action & Sentinel` while keeping the source intact."
+        ),
+    ]
+
+    if source_id:
+        lines.append(f"Source conversation ID (reference only): {source_id}")
+
+    lines.extend(
+        [
+            "",
+            "--- BEGIN AUTHORITATIVE HANDOFF PACKET ---",
+            packet_text.rstrip(),
+            "--- END AUTHORITATIVE HANDOFF PACKET ---",
+        ]
+    )
+    return "\n".join(lines) + "\n"

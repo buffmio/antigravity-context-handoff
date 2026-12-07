@@ -1,11 +1,8 @@
-#!/usr/bin/env python3
-"""Antigravity transcript evidence extraction and fail-closed usage ledger."""
+"""Fail-closed Antigravity transcript token, occupancy, and compaction ledger."""
 
 from __future__ import annotations
 
-import argparse
 import json
-import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -16,12 +13,11 @@ if str(_SCRIPT_DIR) not in sys.path:
 
 from handoff_core import (  # noqa: E402
     ACCOUNTING_BASIS,
-    GOAL_STATUSES,
-    extract_tool_json_objects,
-    load_transcript_full_contents,
+    format_utc_z,
+    is_compaction_drop,
+    is_explicit_compaction_step,
     parse_iso_utc,
     utc_now_iso,
-    write_verified_json,
 )
 
 USAGE_FIELDS: tuple[str, ...] = (
@@ -32,51 +28,7 @@ USAGE_FIELDS: tuple[str, ...] = (
     "total_tokens",
 )
 
-SAFE_RECEIPT_KEYS: tuple[str, ...] = (
-    "command",
-    "decision",
-    "lifecycle_state",
-    "handoff_id",
-    "valid",
-    "archived_confirmed",
-    "goal_status",
-    "status",
-    "proceed",
-)
-
-COMPACTION_MIN_PREV_TOKENS = 50_000
-COMPACTION_DROP_RATIO = 0.65
 SAVINGS_STATUS = "unproven: no equivalent accepted-work control"
-_FAILED_STEP_STATUSES = frozenset({"CANCELLED", "CANCELED", "FAILED", "ERROR"})
-
-
-def is_explicit_compaction_step(step: dict[str, Any]) -> bool:
-    """Return True if a transcript step represents a completed explicit compaction/checkpoint."""
-    step_type = step.get("type")
-    if not isinstance(step_type, str):
-        return False
-    upper_type = step_type.strip().upper()
-    if not (
-        upper_type == "CHECKPOINT"
-        or "COMPACT" in upper_type
-        or "SUMMARIZ" in upper_type
-    ):
-        return False
-    status = step.get("status")
-    if isinstance(status, str) and status.strip().upper() in _FAILED_STEP_STATUSES:
-        return False
-    return True
-
-_TRACKED_CMD_RE = re.compile(
-    r"(?:handoff_cli\.py|handoff_evidence\.py|ConversationService)\b"
-)
-_VERIFIED_HANDSHAKE_STATES = frozenset(
-    {
-        "HANDSHAKE_VERIFIED",
-        "SOURCE_ARCHIVE_READY",
-        "SOURCE_ARCHIVED_CONFIRMED",
-    }
-)
 
 
 def _validate_optional_counter(value: Any, name: str) -> int | None:
@@ -128,10 +80,6 @@ def _validate_usage_dict(usage: Any) -> dict[str, int | None]:
             f"input_tokens ({inp}) + output_tokens ({out}) != total_tokens ({total})"
         )
     return validated
-
-
-def _format_utc_z(dt: Any) -> str:
-    return dt.isoformat().replace("+00:00", "Z")
 
 
 def resolve_transcript_path(
@@ -237,7 +185,9 @@ class AntigravityTranscriptLedger:
             self.tool_calls += len(raw_tool_calls)
 
         uncached = _validate_optional_counter(step.get("input_tokens"), "input_tokens")
-        cached = _validate_optional_counter(step.get("cache_read_tokens"), "cache_read_tokens")
+        cached = _validate_optional_counter(
+            step.get("cache_read_tokens"), "cache_read_tokens"
+        )
         output = _validate_optional_counter(step.get("output_tokens"), "output_tokens")
 
         if uncached is None:
@@ -260,14 +210,13 @@ class AntigravityTranscriptLedger:
             if self.pending_explicit_compaction:
                 # Explicit CHECKPOINT/COMPACT step already recorded this compaction.
                 self.pending_explicit_compaction = False
-            elif (
-                self.latest_context_tokens is not None
-                and self.latest_context_tokens >= COMPACTION_MIN_PREV_TOKENS
-                and context_tokens <= int(self.latest_context_tokens * COMPACTION_DROP_RATIO)
-            ):
+            elif is_compaction_drop(self.latest_context_tokens, context_tokens):
                 self.compactions += 1
             self.latest_context_tokens = context_tokens
-            if self.peak_context_tokens is None or context_tokens > self.peak_context_tokens:
+            if (
+                self.peak_context_tokens is None
+                or context_tokens > self.peak_context_tokens
+            ):
                 self.peak_context_tokens = context_tokens
         else:
             self.latest_context_tokens = None
@@ -309,34 +258,18 @@ class AntigravityTranscriptLedger:
         }
 
 
-def _sanitize_receipt(obj: dict[str, Any]) -> dict[str, Any]:
-    receipt: dict[str, Any] = {}
-    for key in SAFE_RECEIPT_KEYS:
-        if key not in obj:
-            continue
-        val = obj[key]
-        if val is None or isinstance(val, (str, bool, int, float)):
-            receipt[key] = val
-    return receipt
-
-
 def snapshot(
     path: str | Path,
     conversation_id: str | None = None,
     until: str | None = None,
 ) -> dict[str, Any]:
-    """Build a fail-closed telemetry and sanitized tool-receipt snapshot of a transcript."""
+    """Build a fail-closed telemetry snapshot of an Antigravity transcript."""
     resolved, conv_id = resolve_transcript_path(path, conversation_id)
 
     cutoff_dt = parse_iso_utc(until) if until is not None else None
-    cutoff_str = _format_utc_z(cutoff_dt) if cutoff_dt is not None else None
+    cutoff_str = format_utc_z(cutoff_dt) if cutoff_dt is not None else None
 
     ledger = AntigravityTranscriptLedger()
-    pending_tool_calls: list[dict[str, Any]] = []
-    full_contents: dict[int, str] | None = None
-    handoff_events: list[dict[str, Any]] = []
-    goal_evidence: dict[str, Any] | None = None
-
     past_cutoff = False
     tail_last_step_index: int | None = None
 
@@ -381,47 +314,6 @@ def snapshot(
 
             ledger.observe_step(step)
 
-            step_type = step.get("type")
-            upper_type = step_type.strip().upper() if isinstance(step_type, str) else ""
-
-            if upper_type == "USER_INPUT":
-                pending_tool_calls = []
-            elif upper_type == "PLANNER_RESPONSE":
-                raw_calls = step.get("tool_calls")
-                pending_tool_calls = (
-                    list(raw_calls) if isinstance(raw_calls, list) else []
-                )
-            elif upper_type == "GENERIC" and pending_tool_calls:
-                call = pending_tool_calls.pop(0)
-                if call.get("name") != "run_command":
-                    continue
-                args = call.get("args")
-                cmd_line = args.get("CommandLine") if isinstance(args, dict) else None
-                if not isinstance(cmd_line, str) or not _TRACKED_CMD_RE.search(cmd_line):
-                    continue
-
-                content = step.get("content")
-                truncated_fields = step.get("truncated_fields")
-                if isinstance(truncated_fields, list) and "content" in truncated_fields:
-                    if full_contents is None:
-                        full_contents = load_transcript_full_contents(resolved, strict=True)
-                    step_idx = step.get("step_index")
-                    if type(step_idx) is int and step_idx in full_contents:
-                        content = full_contents[step_idx]
-
-                seen_in_step: list[dict[str, Any]] = []
-                for obj in extract_tool_json_objects(content):
-                    sanitized = _sanitize_receipt(obj)
-                    if sanitized and sanitized not in seen_in_step:
-                        seen_in_step.append(sanitized)
-                        handoff_events.append(sanitized)
-                    raw_goal = obj.get("goal_status")
-                    if isinstance(raw_goal, str) and raw_goal in GOAL_STATUSES:
-                        goal_evidence = {
-                            "goal_status": raw_goal,
-                            "source_step": step.get("step_index"),
-                        }
-
     result = ledger.finalize()
     result.update(
         {
@@ -429,8 +321,6 @@ def snapshot(
             "transcript_path": str(resolved),
             "cutoff": cutoff_str,
             "generated_at": utc_now_iso(),
-            "handoff_events": handoff_events,
-            "goal_evidence": goal_evidence,
         }
     )
     return result
@@ -445,7 +335,9 @@ def aggregate_usage(paths: list[str | Path]) -> tuple[dict[str, Any], int]:
     expected_basis: str | None = None
 
     if not paths:
-        errors.append({"path": "", "error": "At least one transcript path is required"})
+        errors.append(
+            {"path": "", "error": "At least one transcript path is required"}
+        )
 
     for raw_path in paths:
         resolved_candidate = Path(raw_path).expanduser().resolve()
@@ -488,7 +380,9 @@ def aggregate_usage(paths: list[str | Path]) -> tuple[dict[str, Any], int]:
             sessions.append(
                 {
                     "conversation_id": conv_id,
-                    "transcript_path": snap.get("transcript_path", str(resolved_candidate)),
+                    "transcript_path": snap.get(
+                        "transcript_path", str(resolved_candidate)
+                    ),
                     "accounting_basis": basis,
                     "usage": usage,
                     "latest_context_tokens": snap.get("latest_context_tokens"),
@@ -504,7 +398,11 @@ def aggregate_usage(paths: list[str | Path]) -> tuple[dict[str, Any], int]:
     if errors:
         payload = {
             "valid": False,
-            "accounting_basis": expected_basis if len({s["accounting_basis"] for s in sessions}) <= 1 else None,
+            "accounting_basis": (
+                expected_basis
+                if len({s["accounting_basis"] for s in sessions}) <= 1
+                else None
+            ),
             "session_count": len(sessions),
             "usage": {field: None for field in USAGE_FIELDS},
             "compactions": None,
@@ -520,7 +418,9 @@ def aggregate_usage(paths: list[str | Path]) -> tuple[dict[str, Any], int]:
     totals: dict[str, int | None] = {}
     for field in USAGE_FIELDS:
         values = [s["usage"][field] for s in sessions]
-        totals[field] = None if any(v is None for v in values) else sum(values)  # type: ignore[arg-type]
+        totals[field] = (
+            None if any(v is None for v in values) else sum(values)  # type: ignore[arg-type]
+        )
 
     validated_totals = _validate_usage_dict(totals)
     payload = {
@@ -537,96 +437,3 @@ def aggregate_usage(paths: list[str | Path]) -> tuple[dict[str, Any], int]:
         "savings_status": SAVINGS_STATUS,
     }
     return payload, 0
-
-
-def _has_verified_handshake(events: list[dict[str, Any]]) -> bool:
-    for ev in events:
-        if ev.get("lifecycle_state") in _VERIFIED_HANDSHAKE_STATES:
-            return True
-        if ev.get("decision") == "HANDSHAKE_VERIFIED":
-            return True
-        if ev.get("command") == "report-handshake" and ev.get("status") == "verified":
-            return True
-    return False
-
-
-def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="handoff_evidence.py",
-        description="Fail-closed Antigravity transcript ledger and evidence snapshot CLI.",
-    )
-    sub = parser.add_subparsers(dest="subcommand", required=True)
-
-    snap_p = sub.add_parser("snapshot", help="Take a fail-closed evidence snapshot.")
-    snap_p.add_argument("transcript", help="Path to transcript.jsonl")
-    snap_p.add_argument("--conversation-id", default=None, help="Explicit conversation ID")
-    snap_p.add_argument("--until", default=None, help="ISO-8601 cutoff timestamp")
-    snap_p.add_argument("--output", default=None, help="Output JSON file path")
-    snap_p.add_argument(
-        "--require-goal-status",
-        choices=GOAL_STATUSES,
-        default=None,
-        help="Fail unless verified goal_evidence matches this status",
-    )
-    snap_p.add_argument(
-        "--require-goal-none",
-        action="store_true",
-        help="Alias for --require-goal-status none",
-    )
-    snap_p.add_argument(
-        "--require-handshake-verified",
-        action="store_true",
-        help="Fail unless a verified handshake receipt is present",
-    )
-
-    return parser
-
-
-def main(argv: list[str] | None = None) -> int:
-    parser = _build_parser()
-    args = parser.parse_args(argv)
-
-    try:
-        if args.subcommand == "snapshot":
-            required_goal = args.require_goal_status
-            if args.require_goal_none:
-                if required_goal is not None and required_goal != "none":
-                    raise ValueError(
-                        f"Conflicting flags: --require-goal-none and --require-goal-status {required_goal}"
-                    )
-                required_goal = "none"
-
-            data = snapshot(
-                args.transcript,
-                conversation_id=args.conversation_id,
-                until=args.until,
-            )
-
-            if required_goal is not None:
-                ge = data.get("goal_evidence")
-                observed = ge.get("goal_status") if isinstance(ge, dict) else None
-                if observed != required_goal:
-                    raise ValueError(
-                        f"Required goal_status={required_goal!r}, observed={observed!r}"
-                    )
-
-            if args.require_handshake_verified and not _has_verified_handshake(
-                data.get("handoff_events", [])
-            ):
-                raise ValueError("Required verified handshake receipt not found")
-
-        else:
-            raise ValueError(f"Unsupported subcommand: {args.subcommand}")
-
-        if args.output:
-            write_verified_json(Path(args.output), data)
-
-        print(json.dumps(data, ensure_ascii=False, indent=2))
-        return 0
-    except (OSError, ValueError, json.JSONDecodeError) as exc:
-        print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
-        return 1
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

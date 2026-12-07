@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ConversationService HTTP+JSON client and zero-token bounded handshake watcher."""
+"""ConversationService HTTP+JSON client, visibility verifier, and observer-only handshake watcher."""
 
 from __future__ import annotations
 
@@ -18,30 +18,27 @@ if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
 from handoff_core import (  # noqa: E402
-    HANDSHAKE_STATUS_TO_LIFECYCLE,
-    HANDSHAKE_STATUS_TO_MARKER,
     HANDSHAKE_STATUSES,
+    HANDSHAKE_STATUS_TO_MARKER,
     extract_tool_json_objects,
     handoff_state_path,
     load_transcript_full_contents,
-    locked_update_json,
     read_json_safe,
     resolve_app_data_dir,
-    utc_now_iso,
+    validate_identifier,
 )
+from handoff_state import extract_persisted_handshake  # noqa: E402
 
 MAX_WAIT_SECONDS = 60.0
 _LOCAL_CHECK_SLICE_SECONDS = 0.05
 
-_STATUS_TO_MARKER: dict[str, str] = HANDSHAKE_STATUS_TO_MARKER
-_MARKER_TO_STATUS: dict[str, str] = {v: k for k, v in _STATUS_TO_MARKER.items()}
-_STATUS_TO_LIFECYCLE: dict[str, str] = HANDSHAKE_STATUS_TO_LIFECYCLE
-_LIFECYCLE_TO_STATUS: dict[str, str] = {v: k for k, v in _STATUS_TO_LIFECYCLE.items()}
-
+_MARKER_TO_STATUS: dict[str, str] = {
+    marker: status for status, marker in HANDSHAKE_STATUS_TO_MARKER.items()
+}
 _MARKER_LINE_RE = re.compile(
-    r"^\s*(HANDOFF VERIFIED|HANDOFF REGRESSION|HANDOFF NEEDS COMPATIBLE PERMISSIONS|HANDOFF GOAL UNVERIFIED)\b"
+    r"^\s*(HANDOFF VERIFIED|HANDOFF REGRESSION|HANDOFF NEEDS COMPATIBLE PERMISSIONS)\b"
 )
-_REPORT_HANDSHAKE_CMD_RE = re.compile(r"\breport-handshake\b")
+_CONFIRM_CMD_RE = re.compile(r"\bconfirm\b")
 
 
 class ConversationServiceError(RuntimeError):
@@ -64,13 +61,6 @@ def _normalize_base_url(address: str) -> str:
     if clean.startswith(("http://", "https://")):
         return clean
     return f"http://{clean}"
-
-
-def _validate_conversation_id(conversation_id: str) -> str:
-    clean = conversation_id.strip() if isinstance(conversation_id, str) else ""
-    if not clean or "/" in clean or "\\" in clean or clean in {".", ".."}:
-        raise ValueError(f"Invalid conversation_id: {conversation_id!r}")
-    return clean
 
 
 class ConversationClient:
@@ -167,7 +157,7 @@ class ConversationClient:
         tags: list[str] | None = None,
         model: str | None = None,
     ) -> dict[str, Any]:
-        """Create a new conversation and optionally submit its initial prompt."""
+        """Create a new conversation and submit its initial prompt."""
         payload: dict[str, Any] = {"title": title}
         if prompt_text:
             payload["prompt"] = [{"text": prompt_text}]
@@ -190,7 +180,6 @@ class ConversationClient:
         self,
         *,
         project_id: str | None = None,
-        tags: list[str] | None = None,
         include_archived: bool = False,
         page_size: int = 50,
         max_pages: int = 10,
@@ -206,8 +195,6 @@ class ConversationClient:
             }
             if project_id:
                 payload["projectId"] = project_id
-            if tags:
-                payload["tags"] = list(tags)
             if page_token:
                 payload["pageToken"] = page_token
 
@@ -228,7 +215,7 @@ class ConversationClient:
 
     def get_conversation(self, conversation_id: str) -> dict[str, Any]:
         """Fetch a single conversation by ID."""
-        clean_id = _validate_conversation_id(conversation_id)
+        clean_id = validate_identifier(conversation_id, "conversation_id")
         resp = self._call("GetConversation", {"conversationId": clean_id})
         conv = resp.get("conversation", resp)
         if not isinstance(conv, dict):
@@ -237,7 +224,7 @@ class ConversationClient:
 
     def archive_conversation(self, conversation_id: str) -> dict[str, Any]:
         """Archive a conversation via UpdateConversation without deleting it."""
-        clean_id = _validate_conversation_id(conversation_id)
+        clean_id = validate_identifier(conversation_id, "conversation_id")
         resp = self._call(
             "UpdateConversation",
             {
@@ -251,9 +238,9 @@ class ConversationClient:
         return conv
 
 
-def destination_transcript_path(app_data_dir: Path, conversation_id: str) -> Path:
+def conversation_transcript_path(app_data_dir: Path, conversation_id: str) -> Path:
     """Return the exact Antigravity transcript.jsonl path for a conversation ID."""
-    clean_id = _validate_conversation_id(conversation_id)
+    clean_id = validate_identifier(conversation_id, "conversation_id")
     base = resolve_app_data_dir(app_data_dir)
     return base / "brain" / clean_id / ".system_generated" / "logs" / "transcript.jsonl"
 
@@ -268,7 +255,7 @@ def verify_destination_visibility(
     wait_transcript_sec: float = 5.0,
 ) -> dict[str, Any]:
     """Verify destination is listed, unpinned, unarchived, accurately titled, and reachable."""
-    dest_id = _validate_conversation_id(destination_id)
+    dest_id = validate_identifier(destination_id, "conversation_id")
     blockers: list[str] = []
 
     listed_found = False
@@ -323,14 +310,18 @@ def verify_destination_visibility(
             blockers.append("destination_is_archived: annotations.archived must be false")
 
         actual_project_id = metadata.get("projectId")
-        expected_proj_norm = expected_project_id.strip() if isinstance(expected_project_id, str) else ""
-        actual_proj_norm = actual_project_id.strip() if isinstance(actual_project_id, str) else ""
+        expected_proj_norm = (
+            expected_project_id.strip() if isinstance(expected_project_id, str) else ""
+        )
+        actual_proj_norm = (
+            actual_project_id.strip() if isinstance(actual_project_id, str) else ""
+        )
         if expected_proj_norm and actual_proj_norm != expected_proj_norm:
             blockers.append(
                 f"project_id_mismatch: expected {expected_proj_norm!r}, got {actual_project_id!r}"
             )
 
-    transcript_path = destination_transcript_path(app_data_dir, dest_id)
+    transcript_path = conversation_transcript_path(app_data_dir, dest_id)
     wait_budget = max(0.0, float(wait_transcript_sec))
     deadline = time.monotonic() + wait_budget
     transcript_exists = transcript_path.is_file()
@@ -346,9 +337,7 @@ def verify_destination_visibility(
 
     verified = len(blockers) == 0
     return {
-        "verified": verified,
         "visibility_verified": verified,
-        "lifecycle_state": "VISIBILITY_VERIFIED" if verified else "HANDOFF_VISIBILITY_UNVERIFIED",
         "destination_id": dest_id,
         "listed": listed_found,
         "title": actual_title,
@@ -404,7 +393,7 @@ def _iter_transcript_steps(transcript_path: Path) -> list[dict[str, Any]]:
 
 
 def scan_destination_handshake(transcript_path: Path) -> dict[str, Any] | None:
-    """Scan PLANNER_RESPONSE markers and positional report-handshake tool outputs only."""
+    """Scan PLANNER_RESPONSE markers and confirm tool JSON outputs, ignoring user/system steps."""
     target = Path(transcript_path)
     steps = _iter_transcript_steps(target)
     if not steps:
@@ -436,10 +425,18 @@ def scan_destination_handshake(transcript_path: Path) -> dict[str, Any] | None:
                     match = _MARKER_LINE_RE.match(line)
                     if match:
                         marker = match.group(1)
+                        marker_status = _MARKER_TO_STATUS[marker]
+                        preserve_perms = bool(
+                            detected is not None
+                            and marker_status == "verified"
+                            and detected.get("status") == "verified"
+                            and detected.get("permissions_verified") is True
+                        )
                         detected = {
-                            "status": _MARKER_TO_STATUS[marker],
+                            "status": marker_status,
                             "marker": marker,
                             "source": "planner_response",
+                            "permissions_verified": preserve_perms,
                             "step_index": step.get("step_index"),
                         }
             continue
@@ -450,24 +447,21 @@ def scan_destination_handshake(transcript_path: Path) -> dict[str, Any] | None:
                 continue
             args = call.get("args")
             cmd_line = args.get("CommandLine") if isinstance(args, dict) else None
-            if not isinstance(cmd_line, str) or not _REPORT_HANDSHAKE_CMD_RE.search(cmd_line):
+            if not isinstance(cmd_line, str) or not _CONFIRM_CMD_RE.search(cmd_line):
                 continue
 
             content, full_contents = _resolve_step_content(step, target, full_contents)
             for obj in extract_tool_json_objects(content):
-                cmd = obj.get("command")
-                if cmd is not None and cmd != "report-handshake":
+                if obj.get("command") != "confirm":
                     continue
-                status = obj.get("handshake_status") or obj.get("status")
-                if not isinstance(status, str) or status not in HANDSHAKE_STATUSES:
-                    lifecycle = obj.get("lifecycle_state")
-                    if isinstance(lifecycle, str):
-                        status = _LIFECYCLE_TO_STATUS.get(lifecycle)
+                status = obj.get("status")
                 if isinstance(status, str) and status in HANDSHAKE_STATUSES:
+                    perms_ok = bool(obj.get("permissions_verified", False)) and status == "verified"
                     detected = {
                         "status": status,
-                        "marker": _STATUS_TO_MARKER[status],
-                        "source": "report-handshake",
+                        "marker": HANDSHAKE_STATUS_TO_MARKER[status],
+                        "source": "confirm",
+                        "permissions_verified": perms_ok,
                         "step_index": step.get("step_index"),
                     }
 
@@ -482,47 +476,17 @@ def _transcript_has_planner_response(transcript_path: Path) -> bool:
     return False
 
 
-def _extract_persisted_handshake(state: dict[str, Any]) -> tuple[str, str] | None:
-    if not isinstance(state, dict):
+def _transcript_signature(transcript_path: Path) -> tuple[int, int, int, int] | None:
+    try:
+        st = transcript_path.stat()
+    except OSError:
         return None
-
-    report = state.get("handshake_report")
-    if isinstance(report, dict):
-        raw_status = report.get("status") or report.get("handshake_status")
-        if isinstance(raw_status, str) and raw_status in HANDSHAKE_STATUSES:
-            return raw_status, "persisted_state"
-
-    top_status = state.get("handshake_status")
-    if isinstance(top_status, str) and top_status in HANDSHAKE_STATUSES:
-        return top_status, "persisted_state"
-
-    lifecycle = state.get("lifecycle_state")
-    if isinstance(lifecycle, str) and lifecycle in _LIFECYCLE_TO_STATUS:
-        return _LIFECYCLE_TO_STATUS[lifecycle], "persisted_state"
-
-    return None
-
-
-def _record_handshake_outcome(
-    state_path: Path,
-    *,
-    status: str,
-    source: str,
-) -> dict[str, Any]:
-    now = utc_now_iso()
-
-    def _updater(current: dict[str, Any]) -> dict[str, Any]:
-        updated = dict(current)
-        lifecycle_state = _STATUS_TO_LIFECYCLE[status]
-        updated["handshake_status"] = status
-        updated["handshake_source"] = source
-        updated["handshake_observed_at"] = now
-        updated["lifecycle_state"] = lifecycle_state
-        updated["destination_verified"] = status == "verified"
-        updated["destination_regression"] = status == "regression"
-        return updated
-
-    return locked_update_json(state_path, _updater)
+    full_path = transcript_path.parent / "transcript_full.jsonl"
+    try:
+        fst = full_path.stat()
+        return (st.st_mtime_ns, st.st_size, fst.st_mtime_ns, fst.st_size)
+    except OSError:
+        return (st.st_mtime_ns, st.st_size, 0, 0)
 
 
 def await_handshake(
@@ -535,10 +499,10 @@ def await_handshake(
     timeout_sec: float = 60.0,
     poll_interval: float = 2.0,
 ) -> dict[str, Any]:
-    """Bounded zero-token wait for destination handshake via state file, transcript, and runState."""
-    dest_id = _validate_conversation_id(destination_id)
+    """Bounded zero-token observer for destination handshake (never mutates handoff state)."""
+    dest_id = validate_identifier(destination_id, "conversation_id")
     state_path = handoff_state_path(data_dir, handoff_id)
-    dest_transcript = destination_transcript_path(app_data_dir, dest_id)
+    dest_transcript = conversation_transcript_path(app_data_dir, dest_id)
 
     bounded_timeout = min(max(float(timeout_sec), 0.0), MAX_WAIT_SECONDS)
     rpc_interval = max(float(poll_interval), 0.05)
@@ -546,42 +510,52 @@ def await_handshake(
     start = time.monotonic()
     deadline = start + bounded_timeout
     last_rpc_check = -float("inf")
-    last_transcript_sig: tuple[int, int] | None = None
+    last_transcript_sig: tuple[int, int, int, int] | None = None
     cached_scan: dict[str, Any] | None = None
     saw_running = False
 
-    def _check_local_handshake() -> tuple[str, str] | None:
+    def _make_result(
+        status: str,
+        source: str,
+        permissions_verified: bool,
+    ) -> dict[str, Any]:
+        return {
+            "handoff_id": handoff_id,
+            "destination_id": dest_id,
+            "status": status,
+            "source": source,
+            "permissions_verified": bool(permissions_verified),
+            "elapsed_sec": round(time.monotonic() - start, 3),
+        }
+
+    def _check_local_handshake() -> tuple[str, str, bool] | None:
         nonlocal last_transcript_sig, cached_scan
         state = read_json_safe(state_path, default={})
-        persisted = _extract_persisted_handshake(state)
+        persisted = extract_persisted_handshake(state)
         if persisted is not None:
-            return persisted
+            return (
+                str(persisted["status"]),
+                str(persisted["source"]),
+                bool(persisted.get("permissions_verified", False)),
+            )
 
-        if dest_transcript.is_file():
-            stat = dest_transcript.stat()
-            sig = (stat.st_mtime_ns, stat.st_size)
+        sig = _transcript_signature(dest_transcript)
+        if sig is not None:
             if sig != last_transcript_sig:
                 last_transcript_sig = sig
                 cached_scan = scan_destination_handshake(dest_transcript)
             if cached_scan is not None:
-                return str(cached_scan["status"]), str(cached_scan["source"])
+                return (
+                    str(cached_scan["status"]),
+                    str(cached_scan["source"]),
+                    bool(cached_scan.get("permissions_verified", False)),
+                )
         return None
 
     while True:
         found = _check_local_handshake()
         if found is not None:
-            status, source = found
-            updated = _record_handshake_outcome(state_path, status=status, source=source)
-            return {
-                "handoff_id": handoff_id,
-                "destination_id": dest_id,
-                "status": status,
-                "handshake_status": status,
-                "lifecycle_state": updated["lifecycle_state"],
-                "verified": bool(updated.get("destination_verified")),
-                "source": source,
-                "elapsed_sec": round(time.monotonic() - start, 3),
-            }
+            return _make_result(*found)
 
         now = time.monotonic()
         if client is not None and (now - last_rpc_check) >= rpc_interval:
@@ -595,62 +569,22 @@ def await_handshake(
 
             if conv is not None:
                 conv_state = conv.get("state")
-                run_state = conv_state.get("runState") if isinstance(conv_state, dict) else None
+                run_state = (
+                    conv_state.get("runState") if isinstance(conv_state, dict) else None
+                )
                 if run_state in {"RUN_STATE_RUNNING", "RUN_STATE_CANCELLING"}:
                     saw_running = True
                 elif run_state == "RUN_STATE_IDLE" and (
                     saw_running or _transcript_has_planner_response(dest_transcript)
                 ):
-                    # Re-check local signals once more before reporting missing.
                     found_after_idle = _check_local_handshake()
                     if found_after_idle is not None:
-                        status, source = found_after_idle
-                        updated = _record_handshake_outcome(
-                            state_path, status=status, source=source
-                        )
-                        return {
-                            "handoff_id": handoff_id,
-                            "destination_id": dest_id,
-                            "status": status,
-                            "handshake_status": status,
-                            "lifecycle_state": updated["lifecycle_state"],
-                            "verified": bool(updated.get("destination_verified")),
-                            "source": source,
-                            "elapsed_sec": round(time.monotonic() - start, 3),
-                        }
-
-                    def _mark_missing(current: dict[str, Any]) -> dict[str, Any]:
-                        updated = dict(current)
-                        updated["handshake_status"] = "handshake-missing"
-                        updated["handshake_observed_at"] = utc_now_iso()
-                        updated["destination_verified"] = False
-                        return updated
-
-                    updated = locked_update_json(state_path, _mark_missing)
-                    return {
-                        "handoff_id": handoff_id,
-                        "destination_id": dest_id,
-                        "status": "handshake-missing",
-                        "handshake_status": "handshake-missing",
-                        "lifecycle_state": updated.get("lifecycle_state", "VISIBILITY_VERIFIED"),
-                        "verified": False,
-                        "source": "run_state_idle",
-                        "elapsed_sec": round(time.monotonic() - start, 3),
-                    }
+                        return _make_result(*found_after_idle)
+                    return _make_result("handshake-missing", "run_state_idle", False)
 
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
         time.sleep(min(_LOCAL_CHECK_SLICE_SECONDS, rpc_interval, remaining))
 
-    current_state = read_json_safe(state_path, default={})
-    return {
-        "handoff_id": handoff_id,
-        "destination_id": dest_id,
-        "status": "timeout",
-        "handshake_status": "timeout",
-        "lifecycle_state": current_state.get("lifecycle_state", "VISIBILITY_VERIFIED"),
-        "verified": False,
-        "source": "timeout",
-        "elapsed_sec": round(time.monotonic() - start, 3),
-    }
+    return _make_result("timeout", "timeout", False)
