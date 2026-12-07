@@ -19,6 +19,7 @@ if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
 from handoff_core import (  # noqa: E402
+    fcntl,
     is_burst_headroom_hit,
     is_compaction_drop,
     is_explicit_compaction_step,
@@ -43,6 +44,9 @@ REMINDER_TURN_INTERVAL = 8
 L2_HIGH_PRESSURE_TURN_INTERVAL = 3
 L2_RATIO_JUMP_STEP = 0.05
 MAX_SYSTEM_MESSAGE_CHARS = 900
+MAX_TAIL_BYTES_PER_CALL = 4 * 1024 * 1024
+MAX_PRUNE_ENTRIES_PER_CALL = 50
+HOOK_LOCK_TIMEOUT_SEC = 0.25
 
 
 def _non_neg_int(value: Any) -> int | None:
@@ -57,6 +61,9 @@ def _default_state(now_iso: str) -> dict[str, Any]:
         "byte_offset": 0,
         "last_step_index": None,
         "last_context_tokens": None,
+        "last_output_tokens": 0,
+        "pending_bytes": 0,
+        "cache_field_missing": False,
         "compactions": 0,
         "pending_explicit_compaction": False,
         "last_notified_compactions": 0,
@@ -122,6 +129,9 @@ def _normalize_state(raw: Any, now_iso: str) -> tuple[dict[str, Any], bool]:
         "byte_offset": _non_neg_int(raw.get("byte_offset")) or 0,
         "last_step_index": _non_neg_int(raw.get("last_step_index")),
         "last_context_tokens": _non_neg_int(raw.get("last_context_tokens")),
+        "last_output_tokens": _non_neg_int(raw.get("last_output_tokens")) or 0,
+        "pending_bytes": _non_neg_int(raw.get("pending_bytes")) or 0,
+        "cache_field_missing": raw.get("cache_field_missing") is True,
         "compactions": _non_neg_int(raw.get("compactions")) or 0,
         "pending_explicit_compaction": raw.get("pending_explicit_compaction") is True,
         "last_notified_compactions": _non_neg_int(raw.get("last_notified_compactions")) or 0,
@@ -141,40 +151,75 @@ def _normalize_state(raw: Any, now_iso: str) -> tuple[dict[str, Any], bool]:
     }, True
 
 
+def _safe_unlink_lock(lock_path: Path) -> None:
+    if not lock_path.exists():
+        return
+    if fcntl is None:
+        try:
+            lock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return
+    try:
+        with open(lock_path, "r+", encoding="utf-8") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                lock_path.unlink(missing_ok=True)
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+    except (BlockingIOError, OSError):
+        pass
+
+
 def _prune_stale_sessions(sessions_dir: Path, keep_path: Path, now_dt: datetime) -> None:
     try:
         if not sessions_dir.is_dir():
             return
         keep_resolved = keep_path.resolve()
+        keep_lock_resolved = (keep_path.parent / f"{keep_path.name}.lock").resolve()
         cutoff = now_dt - timedelta(days=STALE_SESSION_DAYS)
         entries = list(sessions_dir.iterdir())
     except OSError:
         return
 
+    scanned = 0
     for entry in entries:
+        if scanned >= MAX_PRUNE_ENTRIES_PER_CALL:
+            break
         try:
-            if not entry.is_file() or entry.suffix != ".json":
+            if not entry.is_file():
                 continue
-            if entry.resolve() == keep_resolved:
+            resolved = entry.resolve()
+            if resolved in {keep_resolved, keep_lock_resolved}:
                 continue
-            data = read_json_safe(entry, default={})
-            raw_ts = data.get("updated_at")
-            updated_dt: datetime | None = None
-            if isinstance(raw_ts, str) and raw_ts.strip():
-                try:
-                    updated_dt = parse_iso_utc(raw_ts)
-                except ValueError:
-                    updated_dt = None
-            if updated_dt is None:
-                updated_dt = datetime.fromtimestamp(entry.stat().st_mtime, tz=timezone.utc)
-            if updated_dt < cutoff:
-                entry.unlink(missing_ok=True)
-                (entry.parent / f"{entry.name}.lock").unlink(missing_ok=True)
+            if entry.suffix == ".json":
+                scanned += 1
+                data = read_json_safe(entry, default={})
+                raw_ts = data.get("updated_at")
+                updated_dt: datetime | None = None
+                if isinstance(raw_ts, str) and raw_ts.strip():
+                    try:
+                        updated_dt = parse_iso_utc(raw_ts)
+                    except ValueError:
+                        updated_dt = None
+                if updated_dt is None:
+                    updated_dt = datetime.fromtimestamp(entry.stat().st_mtime, tz=timezone.utc)
+                if updated_dt < cutoff:
+                    entry.unlink(missing_ok=True)
+                    _safe_unlink_lock(entry.parent / f"{entry.name}.lock")
+            elif entry.name.endswith(".json.lock") or entry.suffix == ".tmp":
+                mtime_dt = datetime.fromtimestamp(entry.stat().st_mtime, tz=timezone.utc)
+                if mtime_dt < cutoff:
+                    if entry.name.endswith(".json.lock"):
+                        _safe_unlink_lock(entry)
+                    else:
+                        entry.unlink(missing_ok=True)
         except OSError:
             continue
 
 
 def _tail_transcript(transcript_path: Path, state: dict[str, Any]) -> None:
+    raw_lines: list[bytes] = []
     try:
         if not transcript_path.is_file():
             return
@@ -185,29 +230,35 @@ def _tail_transcript(transcript_path: Path, state: dict[str, Any]) -> None:
                 byte_offset = 0
                 state["byte_offset"] = 0
                 state["last_step_index"] = None
+                state["last_context_tokens"] = None
+                state["last_output_tokens"] = 0
+                state["pending_bytes"] = 0
+                state["cache_field_missing"] = False
+                state["compactions"] = 0
                 state["pending_explicit_compaction"] = False
                 state["recent_deltas"] = []
                 state["recent_max_delta"] = 0
             if file_size == byte_offset:
                 return
             handle.seek(byte_offset)
-            chunk = handle.read()
+            consumed = 0
+            while consumed < MAX_TAIL_BYTES_PER_CALL:
+                raw_line = handle.readline()
+                if not raw_line:
+                    break
+                if not raw_line.endswith(b"\n"):
+                    # Incomplete trailing line; stop before consuming it.
+                    break
+                raw_lines.append(raw_line)
+                consumed += len(raw_line)
+            if not raw_lines:
+                return
+            state["byte_offset"] = byte_offset + consumed
     except OSError:
         return
 
-    if not chunk:
-        return
-
-    last_nl = chunk.rfind(b"\n")
-    if last_nl == -1:
-        return
-
-    complete_bytes = chunk[: last_nl + 1]
-    state["byte_offset"] = byte_offset + last_nl + 1
-
-    text = complete_bytes.decode("utf-8", errors="replace")
-    for raw_line in text.split("\n"):
-        stripped = raw_line.strip()
+    for raw_line_bytes in raw_lines:
+        stripped = raw_line_bytes.decode("utf-8", errors="replace").strip()
         if not stripped:
             continue
         try:
@@ -217,23 +268,43 @@ def _tail_transcript(transcript_path: Path, state: dict[str, Any]) -> None:
         if not isinstance(step, dict):
             continue
 
+        step_type = step.get("type")
+        upper_type = step_type.strip().upper() if isinstance(step_type, str) else ""
+
         if "step_index" in step:
             idx = _non_neg_int(step["step_index"])
             if idx is None:
                 continue
             last_idx = state["last_step_index"]
-            if last_idx is not None and idx <= last_idx:
-                continue
-            state["last_step_index"] = idx
+            if last_idx is not None:
+                if idx < last_idx:
+                    if upper_type != "USER_INPUT":
+                        continue
+                    # Antigravity Revert/Rewind appends USER_INPUT at an earlier step_index.
+                    state["last_step_index"] = idx
+                    state["pending_explicit_compaction"] = False
+                    state["last_context_tokens"] = None
+                    state["last_output_tokens"] = 0
+                    state["pending_bytes"] = 0
+                elif idx == last_idx:
+                    continue
+                else:
+                    state["last_step_index"] = idx
+            else:
+                state["last_step_index"] = idx
 
-        step_type = step.get("type")
-        upper_type = step_type.strip().upper() if isinstance(step_type, str) else ""
         if is_explicit_compaction_step(step):
             state["compactions"] += 1
             state["pending_explicit_compaction"] = True
 
         if upper_type != "PLANNER_RESPONSE":
+            state["pending_bytes"] = _non_neg_int(state.get("pending_bytes")) or 0
+            state["pending_bytes"] += len(raw_line_bytes)
             continue
+
+        state["pending_bytes"] = 0
+        out_tok = _non_neg_int(step.get("output_tokens"))
+        state["last_output_tokens"] = out_tok or 0
 
         step_model = step.get("model")
         if isinstance(step_model, str) and step_model.strip():
@@ -241,8 +312,12 @@ def _tail_transcript(transcript_path: Path, state: dict[str, Any]) -> None:
 
         inp = _non_neg_int(step.get("input_tokens"))
         cached = _non_neg_int(step.get("cache_read_tokens"))
-        if inp is None or cached is None:
+        if inp is None:
+            state["pending_explicit_compaction"] = False
             continue
+        if cached is None:
+            cached = 0
+            state["cache_field_missing"] = True
 
         ctx_tokens = inp + cached
         prev_tokens = state["last_context_tokens"]
@@ -269,15 +344,26 @@ def _tail_transcript(transcript_path: Path, state: dict[str, Any]) -> None:
         state["last_context_tokens"] = ctx_tokens
 
 
+def _effective_burst_delta(state: dict[str, Any], last_user_input: Any = None) -> int:
+    pending_bytes = _non_neg_int(state.get("pending_bytes")) or 0
+    if isinstance(last_user_input, str) and last_user_input:
+        pending_bytes += len(last_user_input.encode("utf-8", errors="replace"))
+    pending_est = pending_bytes // 4
+    out_tok = _non_neg_int(state.get("last_output_tokens")) or 0
+    return max(state["recent_max_delta"], out_tok + pending_est)
+
+
 def _compute_level_and_reason(
     state: dict[str, Any],
     thresholds: dict[str, float],
+    *,
+    effective_delta: int | None = None,
 ) -> tuple[int, str | None]:
     compactions = state["compactions"]
     ratio = state["context_ratio"]
     tokens = state["last_context_tokens"]
     window = state["context_window"]
-    recent_max_delta = state["recent_max_delta"]
+    burst_delta = state["recent_max_delta"] if effective_delta is None else effective_delta
 
     l1_ratio = thresholds["l1_ratio"]
     l2_ratio = thresholds["l2_ratio"]
@@ -287,18 +373,21 @@ def _compute_level_and_reason(
         return 2, "compaction_loss"
     if ratio is not None and ratio >= l2_ratio:
         return 2, "ratio_l2"
-    if is_burst_headroom_hit(tokens, window, recent_max_delta, burst_l2_ratio):
+    if is_burst_headroom_hit(tokens, window, burst_delta, burst_l2_ratio):
         return 2, "burst_headroom_l2"
     if ratio is not None and ratio >= l1_ratio:
         return 1, "ratio_l1"
     return 0, None
 
 
-def _assess_command(conv_id: str) -> str:
-    return (
+def _assess_command(conv_id: str, data_dir: Path | None = None) -> str:
+    cmd = (
         f"python3 {shlex.quote(str(_CLI_PATH))} assess "
         f"--from-state --conversation-id {shlex.quote(conv_id)}"
     )
+    if data_dir is not None:
+        cmd += f" --data-dir {shlex.quote(str(data_dir))}"
+    return cmd
 
 
 def _format_system_message(
@@ -311,17 +400,23 @@ def _format_system_message(
     tokens = state["last_context_tokens"]
     window = state["context_window"]
     ratio = state["context_ratio"]
+    model = state.get("model")
 
     tokens_str = str(tokens) if tokens is not None else "unknown"
     window_str = str(window) if window is not None else "unknown"
     ratio_str = f"{ratio * 100:.1f}%" if ratio is not None else "unknown"
 
-    metrics = f"context_tokens={tokens_str}, context_window={window_str}, ratio={ratio_str}"
+    metrics_parts = [
+        f"context_tokens={tokens_str}",
+        f"context_window={window_str}",
+        f"ratio={ratio_str}",
+    ]
+    if isinstance(model, str) and model.strip():
+        metrics_parts.append(f"model={model.strip()}")
     if include_delta_compactions:
-        metrics += (
-            f", recent_max_delta={state['recent_max_delta']}, "
-            f"compactions={state['compactions']}"
-        )
+        metrics_parts.append(f"recent_max_delta={state['recent_max_delta']}")
+        metrics_parts.append(f"compactions={state['compactions']}")
+    metrics = ", ".join(metrics_parts)
 
     sys_text = f"{header}: {metrics}. {guidance}"
     if len(sys_text) > MAX_SYSTEM_MESSAGE_CHARS:
@@ -336,10 +431,11 @@ def _build_notification(
     reason: str | None,
     state: dict[str, Any],
     conv_id: str,
+    data_dir: Path | None = None,
 ) -> dict[str, Any]:
     window_source = state.get("window_source") or "unknown"
     reason_str = reason or "unknown"
-    assess_cmd = _assess_command(conv_id)
+    assess_cmd = _assess_command(conv_id, data_dir)
 
     if level >= 2 and reason == "compaction_loss":
         guidance = (
@@ -377,9 +473,10 @@ def _build_quality_check_notification(
     state: dict[str, Any],
     qc_tokens: int,
     conv_id: str,
+    data_dir: Path | None = None,
 ) -> dict[str, Any]:
     window_source = state.get("window_source") or "unknown"
-    assess_cmd = _assess_command(conv_id)
+    assess_cmd = _assess_command(conv_id, data_dir)
     guidance = (
         "Long context quality self-check (one-shot). "
         "ACTION: Silently check for stale exploration noise, phase transition, or drift "
@@ -427,7 +524,7 @@ def _handle_session_start(payload: dict[str, Any], conv_id: str) -> dict[str, An
         _refresh_window_and_ratio(state, cfg)
         return state
 
-    locked_update_json(state_path, _init_state)
+    locked_update_json(state_path, _init_state, timeout_sec=HOOK_LOCK_TIMEOUT_SEC)
     _prune_stale_sessions(state_path.parent, state_path, now_dt)
     return {}
 
@@ -467,8 +564,11 @@ def _handle_pre_invocation(payload: dict[str, Any], conv_id: str) -> dict[str, A
 
         _refresh_window_and_ratio(state, cfg)
         thresholds = resolve_monitoring_thresholds(cfg=cfg)
+        eff_delta = _effective_burst_delta(state, last_user_input)
 
-        level, reason = _compute_level_and_reason(state, thresholds)
+        level, reason = _compute_level_and_reason(
+            state, thresholds, effective_delta=eff_delta
+        )
         prev_level = state["last_level"]
         should_notify = False
         should_quality_check = False
@@ -484,8 +584,15 @@ def _handle_pre_invocation(payload: dict[str, Any], conv_id: str) -> dict[str, A
             state["quality_check_emitted"] = True
             ratio = state["context_ratio"]
             last_notified_ratio = state["last_notified_ratio"]
-            high_pressure_l2 = reason in {"ratio_l2", "burst_headroom_l2"} or (
-                ratio is not None and ratio >= thresholds["l2_ratio"]
+            high_pressure_l2 = (
+                reason in {"ratio_l2", "burst_headroom_l2"}
+                or (ratio is not None and ratio >= thresholds["l2_ratio"])
+                or is_burst_headroom_hit(
+                    state["last_context_tokens"],
+                    state["context_window"],
+                    eff_delta,
+                    thresholds["burst_l2_ratio"],
+                )
             )
             ratio_jumped = bool(
                 high_pressure_l2
@@ -534,16 +641,16 @@ def _handle_pre_invocation(payload: dict[str, Any], conv_id: str) -> dict[str, A
         state["updated_at"] = now_iso
 
         if should_notify:
-            response_holder[0] = _build_notification(level, reason, state, conv_id)
+            response_holder[0] = _build_notification(level, reason, state, conv_id, data_dir)
         elif should_quality_check and qc_threshold is not None:
             response_holder[0] = _build_quality_check_notification(
-                state, qc_threshold, conv_id
+                state, qc_threshold, conv_id, data_dir
             )
         else:
             response_holder[0] = {}
         return state
 
-    locked_update_json(state_path, _update_state)
+    locked_update_json(state_path, _update_state, timeout_sec=HOOK_LOCK_TIMEOUT_SEC)
     return response_holder[0]
 
 

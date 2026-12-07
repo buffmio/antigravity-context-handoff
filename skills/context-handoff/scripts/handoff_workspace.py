@@ -11,6 +11,8 @@ from pathlib import Path
 from typing import Any
 
 GIT_TIMEOUT_SEC = 10.0
+MAX_UNTRACKED_FILES_HASHED = 256
+MAX_UNTRACKED_FILE_BYTES = 1_048_576
 
 
 def run_git(cwd: Path, git_args: list[str]) -> subprocess.CompletedProcess[str] | None:
@@ -75,6 +77,83 @@ def hash_git_diff(repo_root: Path, *, unborn_head: bool) -> str | None:
     return hasher.hexdigest() if rc == 0 else None
 
 
+def hash_git_porcelain(repo_root: Path) -> str | None:
+    """Hash `git status --porcelain -z` plus bounded untracked file contents."""
+    if not repo_root.is_dir():
+        return None
+    proc = run_git(repo_root, ["status", "--porcelain", "-z"])
+    if not proc or proc.returncode != 0:
+        return None
+    raw = proc.stdout
+    hasher = hashlib.sha256()
+    hasher.update(raw.encode("utf-8", errors="replace"))
+
+    untracked_hashed = 0
+    entries = raw.split("\x00")
+    idx = 0
+    while idx < len(entries):
+        entry = entries[idx]
+        idx += 1
+        if not entry or len(entry) < 4:
+            continue
+        code = entry[:2]
+        rel_path = entry[3:]
+        # Rename/copy entries consume an extra NUL-separated source path token.
+        if code[0] in {"R", "C"} or code[1] in {"R", "C"}:
+            idx += 1
+            continue
+        if code != "??" or untracked_hashed >= MAX_UNTRACKED_FILES_HASHED:
+            continue
+        candidate = (repo_root / rel_path)
+        hasher.update(b"\x00UNTRACKED:" + rel_path.encode("utf-8", errors="replace") + b":")
+        try:
+            if candidate.is_file() and not candidate.is_symlink():
+                size = candidate.stat().st_size
+                if size <= MAX_UNTRACKED_FILE_BYTES:
+                    hasher.update(candidate.read_bytes())
+                else:
+                    hasher.update(f"oversize:{size}".encode("ascii"))
+                untracked_hashed += 1
+        except OSError:
+            hasher.update(b"unreadable")
+    return hasher.hexdigest()
+
+
+def _probe_tracked_repo(base_cwd: Path, raw_path: Path) -> dict[str, Any]:
+    candidate = Path(raw_path).expanduser()
+    if not candidate.is_absolute():
+        candidate = base_cwd / candidate
+    resolved = candidate.resolve()
+    if not resolved.is_dir():
+        return {
+            "path": str(resolved),
+            "exists": False,
+            "workspace_kind": "missing",
+            "repo_root": None,
+            "repo_name": None,
+            "branch": None,
+            "head": None,
+            "dirty": False,
+            "status_summary": "missing",
+            "diff_sha256": None,
+            "porcelain_sha256": None,
+        }
+    info = detect_workspace_info(resolved, [resolved])
+    return {
+        "path": str(resolved),
+        "exists": True,
+        "workspace_kind": info["workspace_kind"],
+        "repo_root": info["repo_root"],
+        "repo_name": info["repo_name"],
+        "branch": info["branch"],
+        "head": info["head"],
+        "dirty": info["dirty"],
+        "status_summary": info["status_summary"],
+        "diff_sha256": info["diff_sha256"],
+        "porcelain_sha256": info["porcelain_sha256"],
+    }
+
+
 def _resolve_git_path(base: Path, raw: str) -> Path:
     candidate = Path(raw.strip())
     if not candidate.is_absolute():
@@ -87,6 +166,7 @@ def detect_workspace_info(
     workspace_roots: list[Path] | None = None,
     *,
     portable_projectless: bool = False,
+    track_repos: list[Path] | None = None,
 ) -> dict[str, Any]:
     """Detect workspace kind, resolved paths, git identity/diff hash, and compatibility."""
     resolved_cwd = Path(cwd).expanduser().resolve()
@@ -116,7 +196,9 @@ def detect_workspace_info(
     unborn_head = False
     dirty = False
     status_summary = "projectless"
+    dirty_summary: str | None = None
     diff_sha256: str | None = None
+    porcelain_sha256: str | None = None
 
     if in_work_tree:
         top_proc = run_git(resolved_cwd, ["rev-parse", "--show-toplevel"])
@@ -162,14 +244,28 @@ def detect_workspace_info(
                 status_summary = (
                     f"dirty ({len(all_lines)} changed)" if dirty else "clean"
                 )
+                if dirty:
+                    preview = [ln.strip() for ln in all_lines[:8]]
+                    if len(all_lines) > 8:
+                        preview.append(f"...(+{len(all_lines) - 8} more)")
+                    dirty_summary = "; ".join(preview)
             else:
                 status_summary = "unknown"
 
             diff_sha256 = hash_git_diff(repo_root, unborn_head=unborn_head)
+            porcelain_sha256 = hash_git_porcelain(repo_root)
         else:
             workspace_kind = "projectless directory"
     else:
         workspace_kind = "projectless directory"
+
+    tracked_repos: list[dict[str, Any]] = []
+    seen_tracked: set[str] = set()
+    for raw_repo in track_repos or []:
+        probed = _probe_tracked_repo(resolved_cwd, raw_repo)
+        if probed["path"] not in seen_tracked:
+            seen_tracked.add(probed["path"])
+            tracked_repos.append(probed)
 
     if workspace_kind in {"primary git checkout", "linked worktree"}:
         compatible = matched_root is not None
@@ -185,7 +281,7 @@ def detect_workspace_info(
         else None
     )
 
-    return {
+    result: dict[str, Any] = {
         "cwd": str(resolved_cwd),
         "workspace_kind": workspace_kind,
         "compatible": compatible,
@@ -203,7 +299,13 @@ def detect_workspace_info(
         "dirty": dirty,
         "status_summary": status_summary,
         "diff_sha256": diff_sha256,
+        "porcelain_sha256": porcelain_sha256,
     }
+    if dirty_summary is not None:
+        result["dirty_summary"] = dirty_summary
+    if tracked_repos:
+        result["tracked_repos"] = tracked_repos
+    return result
 
 
 def format_workspace_compatibility_desc(ws_info: dict[str, Any]) -> str:
@@ -223,6 +325,39 @@ def format_workspace_compatibility_desc(ws_info: dict[str, Any]) -> str:
             "(projectless; pass --portable-projectless only if input is self-contained)"
         )
     return "needs-compatible-workspace (outside declared workspace roots)"
+
+
+def _compare_tracked_repos(
+    expected_ws: dict[str, Any],
+    observed_ws: dict[str, Any],
+    observed_cwd: Path,
+) -> list[str]:
+    expected_list = expected_ws.get("tracked_repos")
+    if not isinstance(expected_list, list) or not expected_list:
+        return []
+    observed_map: dict[str, dict[str, Any]] = {}
+    raw_obs = observed_ws.get("tracked_repos")
+    if isinstance(raw_obs, list):
+        for item in raw_obs:
+            if isinstance(item, dict) and isinstance(item.get("path"), str):
+                observed_map[str(Path(item["path"]).expanduser().resolve())] = item
+
+    mismatches: list[str] = []
+    for exp in expected_list:
+        if not isinstance(exp, dict) or not isinstance(exp.get("path"), str):
+            continue
+        exp_path = str(Path(exp["path"]).expanduser().resolve())
+        obs = observed_map.get(exp_path) or _probe_tracked_repo(observed_cwd, Path(exp_path))
+        if exp.get("exists") is True and obs.get("exists") is not True:
+            mismatches.append(f"tracked_repo_mismatch: {exp_path} is missing")
+            continue
+        for field in ("workspace_kind", "branch", "head", "diff_sha256", "porcelain_sha256"):
+            exp_val = exp.get(field)
+            if exp_val is not None and obs.get(field) != exp_val:
+                mismatches.append(
+                    f"tracked_repo_mismatch: {exp_path} {field} expected {exp_val!r}, got {obs.get(field)!r}"
+                )
+    return mismatches
 
 
 def compare_workspace(
@@ -256,6 +391,7 @@ def compare_workspace(
             )
         if not observed_cwd.is_dir():
             mismatches.append(f"destination_directory_missing: {observed_cwd}")
+        mismatches.extend(_compare_tracked_repos(expected_ws, observed_ws, observed_cwd))
         return mismatches
 
     if not isinstance(expected_ws, dict):
@@ -266,6 +402,7 @@ def compare_workspace(
     expected_branch = expected_ws.get("branch")
     expected_head = expected_ws.get("head")
     expected_diff = expected_ws.get("diff_sha256")
+    expected_porcelain = expected_ws.get("porcelain_sha256")
     expected_repo_root = expected_ws.get("repo_root")
 
     has_expectation = any(
@@ -276,6 +413,7 @@ def compare_workspace(
             expected_branch,
             expected_head,
             expected_diff,
+            expected_porcelain,
         )
     )
     if not has_expectation:
@@ -333,5 +471,11 @@ def compare_workspace(
             f"diff_sha256_mismatch: expected {expected_diff!r}, "
             f"got {observed_ws.get('diff_sha256')!r}"
         )
+    if expected_porcelain is not None and observed_ws.get("porcelain_sha256") != expected_porcelain:
+        mismatches.append(
+            f"porcelain_sha256_mismatch: expected {expected_porcelain!r}, "
+            f"got {observed_ws.get('porcelain_sha256')!r}"
+        )
+    mismatches.extend(_compare_tracked_repos(expected_ws, observed_ws, observed_cwd))
 
     return mismatches

@@ -162,7 +162,10 @@ class AntigravityTranscriptLedger:
                             f"non-monotonic step index: {step_index} < {self.last_step_index}"
                         )
                     # Antigravity Revert/Rewind appends a new USER_INPUT at an earlier step_index.
+                    # Reset latest_context_tokens so the rewound branch's smaller occupancy is not
+                    # misclassified as a lossy compaction drop.
                     self.pending_explicit_compaction = False
+                    self.latest_context_tokens = None
                 elif step_index == self.last_step_index:
                     if upper_type == "PLANNER_RESPONSE" or explicit_compaction:
                         raise ValueError(

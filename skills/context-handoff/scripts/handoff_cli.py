@@ -26,6 +26,7 @@ from conversation_bridge import (  # noqa: E402
 from handoff_core import (  # noqa: E402
     HANDSHAKE_STATUSES,
     HANDSHAKE_STATUS_TO_MARKER,
+    fcntl,
     handoff_state_path,
     is_burst_headroom_hit,
     load_plugin_config,
@@ -129,22 +130,29 @@ def _evaluate_assess(
     eff_used, eff_window = used_tokens, context_window
     eff_window_source = "cli_arg" if context_window is not None else "unknown"
     eff_recent_max_delta = 0
+    assess_warnings: list[str] = []
 
     if from_state:
+        if not session_state:
+            assess_warnings.append(
+                "session_state_missing: hook telemetry not found for conversation_id"
+            )
         if eff_used is None and type(session_state.get("last_context_tokens")) is int and session_state["last_context_tokens"] >= 0:
             eff_used = session_state["last_context_tokens"]
         if eff_window is None:
-            raw_w = session_state.get("context_window")
-            if type(raw_w) is int and raw_w > 0:
-                eff_window = raw_w
-                raw_src = session_state.get("window_source")
-                eff_window_source = (
-                    raw_src.strip()
-                    if isinstance(raw_src, str) and raw_src.strip()
-                    else resolve_context_window(session_state.get("model"), cfg=cfg)[1]
-                )
-            elif eff_used is not None:
-                eff_window, eff_window_source = resolve_context_window(session_state.get("model"), cfg=cfg)
+            live_w, live_src = resolve_context_window(session_state.get("model"), cfg=cfg)
+            if live_w is not None:
+                eff_window, eff_window_source = live_w, live_src
+            else:
+                raw_w = session_state.get("context_window")
+                if type(raw_w) is int and raw_w > 0:
+                    eff_window = raw_w
+                    raw_src = session_state.get("window_source")
+                    eff_window_source = (
+                        raw_src.strip()
+                        if isinstance(raw_src, str) and raw_src.strip()
+                        else "unknown"
+                    )
         raw_delta = session_state.get("recent_max_delta")
         if type(raw_delta) is int and raw_delta > 0:
             eff_recent_max_delta = raw_delta
@@ -213,6 +221,7 @@ def _evaluate_assess(
         "handoff_reasons": handoff_reasons,
         "checkpoint_reasons": checkpoint_reasons,
         "unsafe_reasons": list(unsafe),
+        "warnings": assess_warnings,
         "from_state": from_state,
         "state_loaded": bool(session_state),
         "conversation_id": conv_id,
@@ -304,7 +313,11 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
             from_file_text = src_path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError) as exc:
             return _error("prepare", f"Failed to read --from-file: {exc}")
-        val_res = validate_packet_text(from_file_text, packet_path=str(src_path.resolve()))
+        val_res = validate_packet_text(
+            from_file_text,
+            max_chars=args.max_chars,
+            packet_path=str(src_path.resolve()),
+        )
         if not val_res["valid"]:
             _emit({"command": "prepare", "valid": False, "errors": val_res["errors"],
                    "warnings": val_res["warnings"], "packet_path": val_res["packet_path"]})
@@ -324,7 +337,13 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
         return _error("prepare", str(exc))
 
     ws_roots = [Path(r) for r in args.workspace_root] if args.workspace_root else None
-    ws_info = detect_workspace_info(Path(args.cwd), ws_roots, portable_projectless=args.portable_projectless)
+    track_repos = [Path(r) for r in args.track_repo] if args.track_repo else None
+    ws_info = detect_workspace_info(
+        Path(args.cwd),
+        ws_roots,
+        portable_projectless=args.portable_projectless,
+        track_repos=track_repos,
+    )
     backup_path = Path(args.output).expanduser().resolve() if args.output else (data_dir / "backups" / f"{handoff_id}.md").resolve()
 
     if ws_info["repo_root"] is not None:
@@ -349,6 +368,7 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
             compatibility_desc=format_workspace_compatibility_desc(ws_info),
             usage_summary=usage_summary, archival_authorized=archival_authorized,
             goal=args.goal, reply_language=args.reply_language, locale=args.locale,
+            parent_handoff_id=args.parent_handoff_id, chain_hop=args.chain_hop,
         )
     )
 
@@ -406,6 +426,7 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     _emit({
         "command": "validate", "valid": res["valid"], "errors": res["errors"],
         "warnings": res["warnings"], "chars": res["chars"],
+        "estimated_tokens": res["estimated_tokens"],
         "max_chars": res["max_chars"], "packet_path": res["packet_path"],
     })
     return 0 if res["valid"] else 1
@@ -463,7 +484,11 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         return _error("dispatch", f"Failed to read packet: {exc}")
 
     # 1. Validate packet
-    val_res = validate_packet_text(packet_text, packet_path=str(packet_path.resolve()))
+    val_res = validate_packet_text(
+        packet_text,
+        max_chars=args.max_chars,
+        packet_path=str(packet_path.resolve()),
+    )
     if not val_res["valid"]:
         _emit({
             "command": "dispatch", "valid": False, "errors": val_res["errors"],
@@ -473,7 +498,13 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         return 1
 
     header = parse_packet_header(packet_text)
-    handoff_id = handoff_id_arg or _clean_opt(header.get("handoff id")) or f"hoff-{uuid.uuid4().hex[:12]}"
+    header_handoff_id = _clean_opt(header.get("handoff id"))
+    if handoff_id_arg and header_handoff_id and handoff_id_arg != header_handoff_id:
+        return _error(
+            "dispatch",
+            f"Explicit --handoff-id {handoff_id_arg!r} conflicts with packet header Handoff ID {header_handoff_id!r}",
+        )
+    handoff_id = handoff_id_arg or header_handoff_id or f"hoff-{uuid.uuid4().hex[:12]}"
     try:
         state_path = handoff_state_path(data_dir, handoff_id)
     except ValueError as exc:
@@ -520,7 +551,21 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         else [Path(r) for r in prepared_ws.get("workspace_roots", [])]
     )
     portable = bool(args.portable_projectless or prepared_ws.get("portable_projectless", False))
-    ws_info = detect_workspace_info(Path(args.cwd or prepared_ws.get("cwd") or "."), ws_roots, portable_projectless=portable)
+    track_repos = (
+        [Path(r) for r in args.track_repo]
+        if args.track_repo
+        else [
+            Path(item["path"])
+            for item in (prepared_ws.get("tracked_repos") or [])
+            if isinstance(item, dict) and isinstance(item.get("path"), str)
+        ]
+    )
+    ws_info = detect_workspace_info(
+        Path(args.cwd or prepared_ws.get("cwd") or "."),
+        ws_roots,
+        portable_projectless=portable,
+        track_repos=track_repos or None,
+    )
 
     base_meta = {
         "handoff_id": handoff_id, "chain_id": chain_id, "source_id": source_id,
@@ -555,6 +600,7 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         cli_path=_SCRIPT_DIR / "handoff_cli.py", handoff_id=handoff_id, chain_id=chain_id,
         source_id=source_id, packet_text=packet_text,
         portable_projectless=portable, archival_authorized=archival_authorized,
+        confirm_cwd=(ws_info["cwd"] if ws_info.get("subdirectory_of_root") else None),
     )
 
     try:
@@ -667,7 +713,21 @@ def _cmd_confirm(args: argparse.Namespace) -> int:
         if args.workspace_root
         else [Path(r) for r in expected_ws.get("workspace_roots", [])]
     )
-    observed_ws = detect_workspace_info(Path(args.cwd), ws_roots, portable_projectless=portable)
+    track_repos = (
+        [Path(r) for r in args.track_repo]
+        if args.track_repo
+        else [
+            Path(item["path"])
+            for item in (expected_ws.get("tracked_repos") or [])
+            if isinstance(item, dict) and isinstance(item.get("path"), str)
+        ]
+    )
+    observed_ws = detect_workspace_info(
+        Path(args.cwd),
+        ws_roots,
+        portable_projectless=portable,
+        track_repos=track_repos or None,
+    )
     mismatches = compare_workspace(expected_ws, observed_ws, portable=portable)
 
     if mismatches:
@@ -738,7 +798,20 @@ def _cleanup_source_session_state(data_dir: Path, source_id: str) -> bool:
         sp = session_state_path(data_dir, source_id)
         existed = sp.exists()
         sp.unlink(missing_ok=True)
-        (sp.parent / f"{sp.name}.lock").unlink(missing_ok=True)
+        lock_path = sp.parent / f"{sp.name}.lock"
+        if lock_path.exists():
+            if fcntl is not None:
+                try:
+                    with open(lock_path, "r+", encoding="utf-8") as lf:
+                        fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        try:
+                            lock_path.unlink(missing_ok=True)
+                        finally:
+                            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+                except (BlockingIOError, OSError):
+                    pass
+            else:
+                lock_path.unlink(missing_ok=True)
         return existed
     except OSError:
         return False
@@ -949,6 +1022,7 @@ def _make_workspace_parent(*, cwd_default: str | None = ".") -> argparse.Argumen
     parent.add_argument("--cwd", default=cwd_default)
     parent.add_argument("--workspace-root", action="append", default=[])
     parent.add_argument("--portable-projectless", action="store_true")
+    parent.add_argument("--track-repo", action="append", default=[])
     return parent
 
 
@@ -1000,6 +1074,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_prep.add_argument("--locale", "--timezone", dest="locale", default=None)
     p_prep.add_argument("--archival-authorized", action="store_true")
     p_prep.add_argument("--from-file", default=None)
+    p_prep.add_argument("--max-chars", type=int, default=12_000)
+    p_prep.add_argument("--parent-handoff-id", default=None)
+    p_prep.add_argument("--chain-hop", type=int, default=None)
     p_prep.add_argument("--output", default=None)
     p_prep.set_defaults(handler=_cmd_prepare)
 
@@ -1020,6 +1097,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_disp.add_argument("--environment-id", default=None)
     p_disp.add_argument("--model", default=None)
     p_disp.add_argument("--title", default=None)
+    p_disp.add_argument("--max-chars", type=int, default=12_000)
     p_disp.add_argument("--archival-authorized", action="store_true")
     p_disp.add_argument("--await", dest="await_handshake", action="store_true")
     p_disp.add_argument("--timeout", type=float, default=60.0)

@@ -8,6 +8,7 @@ import os
 import re
 import tempfile
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
@@ -24,7 +25,7 @@ MODEL_CONTEXT_WINDOWS: tuple[tuple[str, int], ...] = (
     ("gemini-4-carbon", 512_000),
     ("gemini-4-hydrogen", 512_000),
     ("gemini-", 256_000),
-    ("claude-", 256_000),
+    ("claude-", 200_000),
     ("gpt-5", 256_000),
     ("gpt-6", 256_000),
 )
@@ -33,6 +34,7 @@ DEFAULT_L1_RATIO = 0.70
 DEFAULT_L2_RATIO = 0.80
 DEFAULT_BURST_L2_RATIO = 0.85
 DEFAULT_QUALITY_CHECK_TOKENS = 200_000
+DEFAULT_QUALITY_CHECK_STEPS = 60
 
 COMPACTION_MIN_PREV_TOKENS = 50_000
 COMPACTION_DROP_RATIO = 0.65
@@ -203,17 +205,45 @@ def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
 def locked_update_json(
     path: Path,
     updater: Callable[[dict[str, Any]], dict[str, Any]],
+    *,
+    timeout_sec: float | None = None,
 ) -> dict[str, Any]:
     """Read-modify-write a JSON object under both thread and POSIX flock exclusion."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     lock_path = target.parent / f"{target.name}.lock"
     thread_lock = _get_thread_lock(target)
+    deadline = (
+        time.monotonic() + max(0.0, float(timeout_sec))
+        if timeout_sec is not None
+        else None
+    )
 
-    with thread_lock:
+    if deadline is not None:
+        remaining = max(0.0, deadline - time.monotonic())
+        if not thread_lock.acquire(timeout=remaining):
+            raise TimeoutError(f"Timed out acquiring thread lock for {target}")
+    else:
+        thread_lock.acquire()
+
+    try:
         with open(lock_path, "a+", encoding="utf-8") as lock_file:
             if fcntl is not None:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                if deadline is None:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                else:
+                    while True:
+                        try:
+                            fcntl.flock(
+                                lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB
+                            )
+                            break
+                        except BlockingIOError as exc:
+                            if time.monotonic() >= deadline:
+                                raise TimeoutError(
+                                    f"Timed out acquiring file lock for {lock_path}"
+                                ) from exc
+                            time.sleep(0.01)
             try:
                 current = read_json_safe(target, default={})
                 updated = updater(current)
@@ -224,6 +254,8 @@ def locked_update_json(
             finally:
                 if fcntl is not None:
                     fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    finally:
+        thread_lock.release()
 
 
 def write_verified_json(output_path: Path, data: dict[str, Any]) -> None:
@@ -281,7 +313,8 @@ def _positive_int(value: Any) -> int | None:
 def _parse_token_budget(raw: str, base_window: int | None = None) -> int | None:
     """Parse an integer, K/M shorthand, or percentage token budget.
 
-    Caps absolute budgets to base_window when base_window is known.
+    Percentage budgets require base_window; explicit absolute/K/M overrides are
+    honored as specified so users can override outdated built-in defaults.
     """
     cleaned = raw.strip()
     if not cleaned:
@@ -309,8 +342,6 @@ def _parse_token_budget(raw: str, base_window: int | None = None) -> int | None:
         return None
     if tokens <= 0:
         return None
-    if base_window is not None and base_window > 0:
-        return min(tokens, base_window)
     return tokens
 
 
@@ -366,6 +397,23 @@ def resolve_quality_check_tokens(
     return DEFAULT_QUALITY_CHECK_TOKENS
 
 
+def resolve_quality_check_steps(
+    data_dir: Path | None = None,
+    *,
+    cfg: dict[str, Any] | None = None,
+) -> int | None:
+    """Return planner-steps quality-check threshold (None disables)."""
+    config = cfg if cfg is not None else load_plugin_config(data_dir)
+    if not isinstance(config, dict) or "quality_check_steps" not in config:
+        return DEFAULT_QUALITY_CHECK_STEPS
+    raw = config.get("quality_check_steps")
+    if raw is None or (type(raw) is int and raw == 0):
+        return None
+    if type(raw) is int and raw > 0:
+        return raw
+    return DEFAULT_QUALITY_CHECK_STEPS
+
+
 def resolve_context_window(
     model: str | None,
     data_dir: Path | None = None,
@@ -412,11 +460,15 @@ def resolve_context_window(
                             base_source = "config_file"
 
             if base_window is None:
+                best_builtin_len = -1
+                best_builtin_val: int | None = None
                 for prefix, window in MODEL_CONTEXT_WINDOWS:
-                    if model_lower.startswith(prefix):
-                        base_window = window
-                        base_source = "builtin_default"
-                        break
+                    if model_lower.startswith(prefix) and len(prefix) > best_builtin_len:
+                        best_builtin_len = len(prefix)
+                        best_builtin_val = window
+                if best_builtin_val is not None:
+                    base_window = best_builtin_val
+                    base_source = "builtin_default"
 
     compact_override = os.environ.get("AGY_CLI_AUTO_COMPACT_OVERRIDE", "").strip()
     if compact_override:

@@ -95,6 +95,29 @@ SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"\s*[:=]\s*[\"']?[A-Za-z0-9._~+/=-]{16,}"
         ),
     ),
+    (
+        "explicit-password-or-client-secret",
+        re.compile(
+            r"(?i)\b(?:password|passwd|client[_-]?secret|csrf[_-]?token)"
+            r"\s*[:=]\s*[\"']?[A-Za-z0-9._~+/=!@#$%^&*-]{12,}"
+        ),
+    ),
+    (
+        "credentialed-url",
+        re.compile(r"\b[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]+:[^/\s@]{8,}@[^\s/]+"),
+    ),
+    (
+        "gitlab-pat",
+        re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}\b"),
+    ),
+    (
+        "npm-token",
+        re.compile(r"\bnpm_[A-Za-z0-9]{20,}\b"),
+    ),
+    (
+        "pypi-token",
+        re.compile(r"\bpypi-[A-Za-z0-9_-]{20,}\b"),
+    ),
 )
 
 TEMPLATE = """# Context Handoff Packet
@@ -145,6 +168,29 @@ _VERIFIED_RE = re.compile(r"\bVERIFIED\b")
 _UNVERIFIED_RE = re.compile(r"\bUNVERIFIED\b")
 _UNVERIFIED_ITEM_LINE_RE = re.compile(
     r"(?m)^\s*(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*)?UNVERIFIED\b"
+)
+_INLINE_UNVERIFIED_TAG_RE = re.compile(r"\(UNVERIFIED\)")
+_VERIFIED_ITEM_LINE_RE = re.compile(
+    r"(?m)^\s*(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*)?VERIFIED\b"
+)
+_BACKUP_LEAK_RE = re.compile(r"[/\\]backups[/\\]hoff-[A-Za-z0-9_-]+\.md\b")
+_HARDCODED_PERMS_CONFIRM_RE = re.compile(
+    r"(?i)\bconfirm\b[^\n`]*?(?<!\[)--permissions-verified\b"
+)
+_NON_NULL_SAVINGS_RE = re.compile(
+    r"(?i)\bsavings_percent\s*[:=]\s*(?!null\b|none\b)[^\s,;)]+"
+)
+_REQUIRED_HEADER_KEYS: tuple[tuple[str, str], ...] = (
+    ("created", "Created"),
+    ("handoff id", "Handoff ID"),
+    ("chain id", "Chain ID"),
+)
+_VALID_ARCHIVAL_VALUES = frozenset({"authorized", "not-authorized"})
+_VALID_KIND_PREFIXES = ("primary git checkout", "linked worktree", "projectless")
+_VALID_COMPAT_PREFIXES = (
+    "compatible",
+    "needs-compatible-workspace",
+    "portable-projectless",
 )
 _HEADING_RE = re.compile(r"^##(?!#)\s+(.+?)\s*$")
 _FENCE_OPEN_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
@@ -220,11 +266,68 @@ def parse_sections(text: str) -> tuple[dict[str, str], list[str]]:
     return sections, errors
 
 
+def _strip_fenced_blocks(text: str) -> str:
+    """Return text with CommonMark fenced code blocks removed."""
+    kept: list[str] = []
+    fence_char: str | None = None
+    fence_len = 0
+    for line in text.splitlines():
+        if fence_char is not None:
+            stripped_l = line.lstrip()
+            if (
+                stripped_l.startswith(fence_char * fence_len)
+                and not stripped_l.rstrip()[fence_len:].strip(fence_char)
+            ):
+                fence_char = None
+                fence_len = 0
+            continue
+        fence_match = _FENCE_OPEN_RE.match(line)
+        if fence_match:
+            marker, info = fence_match.group(1), fence_match.group(2)
+            if not (marker[0] == "`" and "`" in info):
+                fence_char = marker[0]
+                fence_len = len(marker)
+                continue
+        kept.append(line)
+    return "\n".join(kept)
+
+
+def estimate_packet_tokens(text: str) -> int:
+    """Estimate token count with CJK-aware weighting (pure heuristic for soft warnings)."""
+    cjk = sum(
+        1
+        for ch in text
+        if ("\u4e00" <= ch <= "\u9fff")
+        or ("\u3000" <= ch <= "\u303f")
+        or ("\uff00" <= ch <= "\uffef")
+    )
+    other = len(text) - cjk
+    return max(1, int(round(cjk * 1.5 + other / 4.0))) if text else 0
+
+
 def parse_packet_header(text: str) -> dict[str, str]:
     """Parse key/value metadata lines appearing before the first level-2 heading."""
     header: dict[str, str] = {}
+    fence_char: str | None = None
+    fence_len = 0
     for line in text.splitlines():
-        if line.startswith("## "):
+        if fence_char is not None:
+            stripped_l = line.lstrip()
+            if (
+                stripped_l.startswith(fence_char * fence_len)
+                and not stripped_l.rstrip()[fence_len:].strip(fence_char)
+            ):
+                fence_char = None
+                fence_len = 0
+            continue
+        fence_match = _FENCE_OPEN_RE.match(line)
+        if fence_match:
+            marker, info = fence_match.group(1), fence_match.group(2)
+            if not (marker[0] == "`" and "`" in info):
+                fence_char = marker[0]
+                fence_len = len(marker)
+                continue
+        if _HEADING_RE.match(line):
             break
         match = _HEADER_LINE_RE.match(line)
         if match:
@@ -232,6 +335,14 @@ def parse_packet_header(text: str) -> dict[str, str]:
             val = match.group(2).strip()
             header[key] = val
     return header
+
+
+def _extract_field_value(body: str, label: str) -> str | None:
+    pattern = re.compile(
+        rf"(?mi)^[^\S\r\n]*-[^\S\r\n]*{re.escape(label)}[^\S\r\n]*:[^\S\r\n]*(\S.*)$"
+    )
+    match = pattern.search(body)
+    return match.group(1).strip() if match else None
 
 
 def _check_required_fields(
@@ -259,6 +370,11 @@ def validate_packet_text(
     if type(max_chars) is not int or max_chars <= 0:
         errors.append("max_chars must be a positive integer")
 
+    header = parse_packet_header(text)
+    for key_lower, display in _REQUIRED_HEADER_KEYS:
+        if not header.get(key_lower, "").strip():
+            errors.append(f"Missing required packet header field: '- {display}: <value>'")
+
     sections, parse_errors = parse_sections(text)
     errors.extend(parse_errors)
 
@@ -272,8 +388,35 @@ def validate_packet_text(
             continue
         _check_required_fields(section_name, body, errors)
 
-    if _PLACEHOLDER_RE.search(text):
+    # Validate enum prefixes on structured fields
+    ws_body = sections.get("Workspace", "")
+    if ws_body.strip():
+        kind_val = _extract_field_value(ws_body, "Kind")
+        if kind_val and not kind_val.lower().startswith(_VALID_KIND_PREFIXES):
+            errors.append(
+                f"Section 'Workspace' field 'Kind' has invalid value {kind_val!r}"
+            )
+        compat_val = _extract_field_value(ws_body, "Compatibility")
+        if compat_val and not compat_val.lower().startswith(_VALID_COMPAT_PREFIXES):
+            errors.append(
+                f"Section 'Workspace' field 'Compatibility' has invalid value {compat_val!r}"
+            )
+
+    state_body = sections.get("Handoff State", "")
+    if state_body.strip():
+        arch_val = _extract_field_value(state_body, "Source archival")
+        if arch_val and arch_val.lower() not in _VALID_ARCHIVAL_VALUES:
+            errors.append(
+                f"Section 'Handoff State' field 'Source archival' must be 'authorized' or 'not-authorized', got {arch_val!r}"
+            )
+
+    if _PLACEHOLDER_RE.search(_strip_fenced_blocks(text)):
         errors.append("Unfilled placeholder marker ([FILL], [TODO], or [TBD]) found")
+
+    if _BACKUP_LEAK_RE.search(text):
+        errors.append(
+            "Packet must not leak a source-side backup packet path (backups/hoff-*.md)"
+        )
 
     verified_body = sections.get("Verified", "")
     if verified_body.strip():
@@ -281,34 +424,60 @@ def validate_packet_text(
             errors.append(
                 "Section 'Verified' must contain explicit 'VERIFIED' marker"
             )
-        if _UNVERIFIED_ITEM_LINE_RE.search(verified_body):
+        if _UNVERIFIED_ITEM_LINE_RE.search(verified_body) or _INLINE_UNVERIFIED_TAG_RE.search(
+            verified_body
+        ):
             errors.append(
                 "Section 'Verified' must not contain 'UNVERIFIED' entries"
             )
 
     unverified_body = sections.get("Unverified & Open", "")
-    if unverified_body.strip() and not _UNVERIFIED_RE.search(unverified_body):
-        errors.append(
-            "Section 'Unverified & Open' must contain explicit 'UNVERIFIED' marker"
-        )
+    if unverified_body.strip():
+        if not _UNVERIFIED_RE.search(unverified_body):
+            errors.append(
+                "Section 'Unverified & Open' must contain explicit 'UNVERIFIED' marker"
+            )
+        if _VERIFIED_ITEM_LINE_RE.search(unverified_body):
+            errors.append(
+                "Section 'Unverified & Open' must not contain line-leading 'VERIFIED' entries"
+            )
 
     for secret_name, pattern in SECRET_PATTERNS:
         if pattern.search(text):
             errors.append(f"Potential secret detected ({secret_name})")
 
+    sentinel_body = sections.get("Next Action & Sentinel", "")
+    if sentinel_body and _HARDCODED_PERMS_CONFIRM_RE.search(sentinel_body):
+        warnings.append(
+            "Section 'Next Action & Sentinel' hardcodes '--permissions-verified' in confirm command; "
+            "use '[--permissions-verified]' so the destination verifies permissions before confirming"
+        )
+
+    if _NON_NULL_SAVINGS_RE.search(text):
+        warnings.append(
+            "Packet mentions non-null savings_percent; honest accounting requires savings_percent=null"
+        )
+
     chars = len(text)
+    estimated_tokens = estimate_packet_tokens(text)
     if type(max_chars) is int and max_chars > 0 and chars > max_chars:
         errors.append(f"Packet length {chars} exceeds max_chars ({max_chars})")
     if chars < 400:
         warnings.append(f"Packet length {chars} is shorter than 400 characters")
+    if estimated_tokens > 4_000:
+        warnings.append(
+            f"Estimated packet token budget ({estimated_tokens}) exceeds 4,000 tokens; consider trimming verbose history"
+        )
 
     return {
         "valid": len(errors) == 0,
         "errors": errors,
         "warnings": warnings,
         "chars": chars,
+        "estimated_tokens": estimated_tokens,
         "max_chars": max_chars,
         "packet_path": packet_path,
+        "header": header,
         "sections": sections,
     }
 
@@ -370,6 +539,8 @@ def hydrate_packet_template(
     goal: str | None = None,
     reply_language: str | None = None,
     locale: str | None = None,
+    parent_handoff_id: str | None = None,
+    chain_hop: int | None = None,
 ) -> str:
     """Auto-hydrate the 9-section packet template with observed metadata."""
     ws_kind = str(ws_info.get("workspace_kind") or "projectless directory")
@@ -386,10 +557,37 @@ def hydrate_packet_template(
         branch_head = f"projectless directory @ {ws_cwd}"
         working_state = "projectless directory (no git repository)"
 
+    extra_ws_lines: list[str] = []
+    if ws_info.get("dirty_summary"):
+        extra_ws_lines.append(f"- Dirty summary: {ws_info['dirty_summary']}")
+    tracked_repos = ws_info.get("tracked_repos")
+    if isinstance(tracked_repos, list) and tracked_repos:
+        formatted = []
+        for item in tracked_repos:
+            if not isinstance(item, dict):
+                continue
+            head_short = (str(item.get("head"))[:7]) if item.get("head") else "unborn"
+            formatted.append(
+                f"{item.get('path')} ({item.get('branch') or 'detached'} @ {head_short}, {item.get('status_summary') or 'unknown'})"
+            )
+        if formatted:
+            extra_ws_lines.append(f"- Tracked subrepos: {'; '.join(formatted)}")
+
+    extra_hdr_lines: list[str] = []
+    if parent_handoff_id and parent_handoff_id.strip():
+        extra_hdr_lines.append(f"- Parent handoff: {parent_handoff_id.strip()}")
+    if type(chain_hop) is int and chain_hop >= 1:
+        extra_hdr_lines.append(f"- Chain hop: {chain_hop}")
+
+    chain_id_line = chain_id + (("\n" + "\n".join(extra_hdr_lines)) if extra_hdr_lines else "")
+    working_state_block = working_state + (
+        ("\n" + "\n".join(extra_ws_lines)) if extra_ws_lines else ""
+    )
+
     replacements: dict[str, str] = {
         "[FILL: UTC ISO-8601 timestamp]": now_iso,
         "[FILL: handoff ID]": handoff_id,
-        "[FILL: chain ID]": chain_id,
+        "[FILL: chain ID]": chain_id_line,
         "[FILL: source conversation ID]": source_id or "unavailable",
         "[FILL: source project ID]": project_id or "unavailable",
         "[FILL: absolute workspace path]": ws_cwd,
@@ -399,7 +597,7 @@ def hydrate_packet_template(
             ws_info.get("repo_name") or ws_cwd
         ),
         "[FILL: branch and HEAD commit, or equivalent identity]": branch_head,
-        "[FILL: clean/dirty summary and diff hash when applicable]": working_state,
+        "[FILL: clean/dirty summary and diff hash when applicable]": working_state_block,
         "[FILL: authorized | not-authorized]": (
             "authorized" if archival_authorized else "not-authorized"
         ),
@@ -433,6 +631,7 @@ def build_destination_prompt(
     packet_text: str,
     portable_projectless: bool,
     archival_authorized: bool,
+    confirm_cwd: str | None = None,
 ) -> str:
     """Build the clean destination initial prompt containing the authoritative inline packet.
 
@@ -441,9 +640,14 @@ def build_destination_prompt(
     cli_ref = shlex.quote(str(Path(cli_path)))
     quoted_id = shlex.quote(handoff_id)
     portable_flag = " --portable-projectless" if portable_projectless else ""
+    cwd_flag = (
+        f" --cwd {shlex.quote(confirm_cwd.strip())}"
+        if isinstance(confirm_cwd, str) and confirm_cwd.strip()
+        else ""
+    )
     confirm_cmd = (
         f"python3 {cli_ref} confirm --handoff-id {quoted_id}"
-        f"{portable_flag} [--permissions-verified]"
+        f"{cwd_flag}{portable_flag} [--permissions-verified]"
     )
 
     lines = [
