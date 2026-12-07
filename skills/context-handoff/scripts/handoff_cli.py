@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified deterministic CLI for Antigravity-native context-handoff (v0.3.0)."""
+"""Unified deterministic CLI for Antigravity-native context-handoff (v0.4.0)."""
 
 from __future__ import annotations
 
@@ -131,6 +131,8 @@ def _evaluate_assess(
     eff_window_source = "cli_arg" if context_window is not None else "unknown"
     eff_recent_max_delta = 0
     assess_warnings: list[str] = []
+    auto_signal_reasons: list[str] = []
+    planner_steps: int | None = None
 
     if from_state:
         if not session_state:
@@ -156,6 +158,14 @@ def _evaluate_assess(
         raw_delta = session_state.get("recent_max_delta")
         if type(raw_delta) is int and raw_delta > 0:
             eff_recent_max_delta = raw_delta
+        raw_auto = session_state.get("auto_signals")
+        if isinstance(raw_auto, list):
+            auto_signal_reasons = sorted(
+                {s.strip() for s in raw_auto if isinstance(s, str) and s.strip()}
+            )
+        raw_psteps = session_state.get("planner_steps")
+        if type(raw_psteps) is int and raw_psteps >= 0:
+            planner_steps = raw_psteps
     elif (used_tokens is None) != (context_window is None):
         raise ValueError("--used-tokens and --context-window must be supplied together")
 
@@ -178,6 +188,9 @@ def _evaluate_assess(
     l1_ratio, l2_ratio, burst_l2_ratio = thresholds["l1_ratio"], thresholds["l2_ratio"], thresholds["burst_l2_ratio"]
     ratio: float | None = eff_used / eff_window if (eff_used is not None and eff_window is not None) else None
 
+    auto_degradation_signals = len(auto_signal_reasons)
+    effective_degradation_signals = max(degradation_signals, auto_degradation_signals)
+
     checkpoint_reasons: list[str] = []
     handoff_reasons: list[str] = []
     if ratio is not None and ratio >= l1_ratio:
@@ -191,10 +204,16 @@ def _evaluate_assess(
         )
     if eff_compactions >= 1:
         handoff_reasons.append(f"{eff_compactions} lossy compaction(s) observed")
-    if degradation_signals >= 2:
-        handoff_reasons.append(f"{degradation_signals} context-degradation signals observed")
-    elif degradation_signals == 1:
+    if effective_degradation_signals >= 2:
+        handoff_reasons.append(
+            f"{effective_degradation_signals} context-degradation signals observed"
+        )
+    elif effective_degradation_signals == 1:
         checkpoint_reasons.append("1 context-degradation signal observed")
+    if ratio is not None and ratio >= l1_ratio and effective_degradation_signals >= 1:
+        handoff_reasons.append(
+            f"L1 context usage ({ratio:.1%}) combined with {effective_degradation_signals} degradation signal(s)"
+        )
     if requested:
         handoff_reasons.append("user explicitly requested a handoff")
 
@@ -214,9 +233,14 @@ def _evaluate_assess(
         "context_window": eff_window,
         "window_source": eff_window_source,
         "recent_max_delta": eff_recent_max_delta,
+        "planner_steps": planner_steps,
         "thresholds": thresholds,
         "compactions": eff_compactions,
-        "degradation_signals": degradation_signals,
+        "degradation_signals": effective_degradation_signals,
+        "reported_degradation_signals": degradation_signals,
+        "auto_degradation_signals": auto_degradation_signals,
+        "auto_signal_reasons": auto_signal_reasons,
+        "effective_degradation_signals": effective_degradation_signals,
         "decision": decision,
         "handoff_reasons": handoff_reasons,
         "checkpoint_reasons": checkpoint_reasons,

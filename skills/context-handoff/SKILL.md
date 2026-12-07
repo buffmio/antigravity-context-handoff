@@ -20,12 +20,12 @@ Use the single unified CLI (`$CLI`, default `~/.gemini/config/plugins/context-ha
 
 ## 8-Stage Handoff Protocol
 
-### 1. Assess Context Pressure
+### 1. Assess Context Pressure & Drift
 On `CONTEXT HANDOFF HEALTH CHECK`, `CONTEXT HANDOFF QUALITY CHECK`, observed attention drift, or explicit user request, count independent degradation signals (repeating a failed attempt, forgetting established constraints, conflating `VERIFIED`/`UNVERIFIED` facts, or needlessly re-reading inspected files) and run:
 ```bash
-python3 "$CLI" assess --from-state --conversation-id <id> [--degradation-signals <n>] [--requested | --standing-authorization] [--unsafe <reason>]
+python3 "$CLI" assess --from-state --conversation-id <id> [--data-dir <dir>] [--degradation-signals <n>] [--requested | --standing-authorization] [--unsafe <reason>]
 ```
-Only proceed when ready and safe.
+`assess --from-state` fuses Hook objective signals (`long_trajectory`, `tool_thrashing`, `redundant_reads`, `output_noise_pressure`, `rewind_churn`, `soft_trim_loss`) via `max(reported, auto)` and upgrades `L1 + >=1` signal to handoff. Only proceed when ready and safe.
 
 ### 2. Reach a Safe Checkpoint
 Never interrupt active file edits, tests, builds, or uploads. Finish or cleanly pause the current step before preparing the packet.
@@ -33,9 +33,9 @@ Never interrupt active file edits, tests, builds, or uploads. Finish or cleanly 
 ### 3. Prepare & Validate Packet
 Generate a hydrated 9-section skeleton and exclusive out-of-repo backup, or validate and save an already authored packet via `--from-file`:
 ```bash
-python3 "$CLI" prepare --workspace-root <root> [--portable-projectless] --source-id <id> --project-id <project> [--transcript <transcript.jsonl>] --goal "<goal>" --reply-language "<lang>" --locale "<tz>" [--archival-authorized] [--from-file <draft.md>]
+python3 "$CLI" prepare --workspace-root <root> [--portable-projectless] [--track-repo <subrepo>] [--parent-handoff-id <id> --chain-hop <n>] --source-id <id> --project-id <project> [--transcript <transcript.jsonl>] --goal "<goal>" --reply-language "<lang>" --locale "<tz>" [--archival-authorized] [--from-file <draft.md>]
 ```
-Pass `--portable-projectless` for non-Git directories (or `--cwd <git-subdir>` for a Git subdirectory). Fill all 9 sections without placeholders or secrets (max 12,000 chars), then validate:
+Pass `--portable-projectless` for non-Git directories (with `--track-repo <subrepo>` to fingerprint nested Git repos, or `--cwd <git-subdir>` for a Git subdirectory). Fill all 9 sections without placeholders or secrets (max 12,000 chars); for mid-flight code work, include a brief active Code Map (key files/symbols), dirty-diff semantics, and key design rationale, and compress settled milestones on multi-hop chains. Then validate:
 ```bash
 python3 "$CLI" validate <packet-path>
 ```

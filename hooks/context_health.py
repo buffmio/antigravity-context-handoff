@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import sys
 from datetime import datetime, timedelta, timezone
@@ -30,13 +31,14 @@ from handoff_core import (  # noqa: E402
     resolve_context_window,
     resolve_monitoring_thresholds,
     resolve_plugin_data_dir,
+    resolve_quality_check_steps,
     resolve_quality_check_tokens,
     session_state_path,
     sha256_text,
     utc_now_iso,
 )
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 STALE_SESSION_DAYS = 30
 L2_COMPACTION_THRESHOLD = 1
 BURST_WINDOW_SIZE = 5
@@ -47,6 +49,45 @@ MAX_SYSTEM_MESSAGE_CHARS = 900
 MAX_TAIL_BYTES_PER_CALL = 4 * 1024 * 1024
 MAX_PRUNE_ENTRIES_PER_CALL = 50
 HOOK_LOCK_TIMEOUT_SEC = 0.25
+
+MAX_PENDING_TOOL_CALLS = 64
+MAX_READ_HASHES = 128
+TOOL_OUTCOME_WINDOW = 12
+READ_OUTCOME_WINDOW = 20
+TRUNCATED_WINDOW = 15
+
+_READ_TOOLS = frozenset({
+    "read_file",
+    "view_file",
+    "view_file_outline",
+    "view_code_item",
+    "grep_search",
+    "find_by_name",
+    "list_dir",
+    "read_resource",
+    "list_resources",
+})
+_WRITE_TOOLS = frozenset({
+    "write_file",
+    "edit_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+    "write_to_file",
+    "apply_patch",
+})
+_PATH_ARG_KEYS = frozenset({
+    "path",
+    "file_path",
+    "filepath",
+    "targetfile",
+    "target_file",
+    "absolute_path",
+    "directorypath",
+    "searchpath",
+})
+_FAILED_STEP_STATUSES = frozenset({"CANCELLED", "CANCELED", "FAILED", "ERROR"})
+_FAILED_EXIT_RE = re.compile(r"Command exited with code [1-9]\d*")
+_FAILED_PREFIX_RE = re.compile(r"^(?:Error:|Traceback \(most recent call last\):)", re.MULTILINE)
 
 
 def _non_neg_int(value: Any) -> int | None:
@@ -72,6 +113,7 @@ def _default_state(now_iso: str) -> dict[str, Any]:
         "recent_max_delta": 0,
         "last_level": 0,
         "quality_check_emitted": False,
+        "emitted_qc_reasons": [],
         "turns_since_notice": 0,
         "last_user_input_hash": "",
         "model": None,
@@ -79,12 +121,35 @@ def _default_state(now_iso: str) -> dict[str, Any]:
         "window_source": "unknown",
         "context_ratio": None,
         "last_trigger_reason": None,
+        "planner_steps": 0,
+        "tool_calls_total": 0,
+        "rewind_count": 0,
+        "soft_trims": 0,
+        "pending_tool_calls": [],
+        "recent_tool_outcomes": [],
+        "consecutive_tool_failures": 0,
+        "last_call_sig": "",
+        "same_call_retry_streak": 0,
+        "read_hashes": {},
+        "recent_read_outcomes": [],
+        "post_compaction_rereads": 0,
+        "recent_truncated": [],
+        "exploration_read_calls": 0,
+        "exploration_delta_tokens": 0,
+        "phase_transition_detected": False,
+        "auto_signals": [],
         "updated_at": now_iso,
     }
 
 
+def _norm_bin_list(raw: Any, limit: int) -> list[int]:
+    if not isinstance(raw, list):
+        return []
+    return [1 if item == 1 else 0 for item in raw[-limit:] if item in (0, 1)]
+
+
 def _normalize_state(raw: Any, now_iso: str) -> tuple[dict[str, Any], bool]:
-    if not isinstance(raw, dict) or raw.get("schema_version") != SCHEMA_VERSION:
+    if not isinstance(raw, dict) or raw.get("schema_version") not in (1, SCHEMA_VERSION):
         return _default_state(now_iso), False
 
     raw_model = raw.get("model")
@@ -124,6 +189,51 @@ def _normalize_state(raw: Any, now_iso: str) -> tuple[dict[str, Any], bool]:
         else None
     )
 
+    raw_qc_reasons = raw.get("emitted_qc_reasons")
+    emitted_qc_reasons = (
+        [str(x) for x in raw_qc_reasons if isinstance(x, str) and x][:32]
+        if isinstance(raw_qc_reasons, list)
+        else (["quality_check_tokens"] if raw.get("quality_check_emitted") is True else [])
+    )
+
+    raw_pending = raw.get("pending_tool_calls")
+    pending_tool_calls: list[list[Any]] = []
+    if isinstance(raw_pending, list):
+        for item in raw_pending[-MAX_PENDING_TOOL_CALLS:]:
+            if (
+                isinstance(item, list)
+                and len(item) == 4
+                and isinstance(item[0], str)
+                and isinstance(item[1], str)
+                and isinstance(item[2], bool)
+                and isinstance(item[3], bool)
+            ):
+                pending_tool_calls.append(item)
+
+    raw_reads = raw.get("read_hashes")
+    read_hashes: dict[str, list[Any]] = {}
+    if isinstance(raw_reads, dict):
+        for k, v in list(raw_reads.items())[-MAX_READ_HASHES:]:
+            if (
+                isinstance(k, str)
+                and isinstance(v, list)
+                and len(v) == 3
+                and type(v[0]) is int
+                and isinstance(v[1], str)
+                and type(v[2]) is int
+            ):
+                read_hashes[k] = v
+
+    raw_auto = raw.get("auto_signals")
+    auto_signals = (
+        sorted({s for s in raw_auto if isinstance(s, str) and s})
+        if isinstance(raw_auto, list)
+        else []
+    )
+
+    raw_sig = raw.get("last_call_sig")
+    last_call_sig = raw_sig if isinstance(raw_sig, str) else ""
+
     return {
         "schema_version": SCHEMA_VERSION,
         "byte_offset": _non_neg_int(raw.get("byte_offset")) or 0,
@@ -139,7 +249,8 @@ def _normalize_state(raw: Any, now_iso: str) -> tuple[dict[str, Any], bool]:
         "recent_deltas": recent_deltas,
         "recent_max_delta": recent_max_delta,
         "last_level": last_level,
-        "quality_check_emitted": raw.get("quality_check_emitted") is True,
+        "quality_check_emitted": raw.get("quality_check_emitted") is True or bool(emitted_qc_reasons),
+        "emitted_qc_reasons": emitted_qc_reasons,
         "turns_since_notice": _non_neg_int(raw.get("turns_since_notice")) or 0,
         "last_user_input_hash": last_hash,
         "model": model,
@@ -147,6 +258,23 @@ def _normalize_state(raw: Any, now_iso: str) -> tuple[dict[str, Any], bool]:
         "window_source": "unknown",
         "context_ratio": None,
         "last_trigger_reason": last_trigger_reason,
+        "planner_steps": _non_neg_int(raw.get("planner_steps")) or 0,
+        "tool_calls_total": _non_neg_int(raw.get("tool_calls_total")) or 0,
+        "rewind_count": _non_neg_int(raw.get("rewind_count")) or 0,
+        "soft_trims": _non_neg_int(raw.get("soft_trims")) or 0,
+        "pending_tool_calls": pending_tool_calls,
+        "recent_tool_outcomes": _norm_bin_list(raw.get("recent_tool_outcomes"), TOOL_OUTCOME_WINDOW),
+        "consecutive_tool_failures": _non_neg_int(raw.get("consecutive_tool_failures")) or 0,
+        "last_call_sig": last_call_sig,
+        "same_call_retry_streak": _non_neg_int(raw.get("same_call_retry_streak")) or 0,
+        "read_hashes": read_hashes,
+        "recent_read_outcomes": _norm_bin_list(raw.get("recent_read_outcomes"), READ_OUTCOME_WINDOW),
+        "post_compaction_rereads": _non_neg_int(raw.get("post_compaction_rereads")) or 0,
+        "recent_truncated": _norm_bin_list(raw.get("recent_truncated"), TRUNCATED_WINDOW),
+        "exploration_read_calls": _non_neg_int(raw.get("exploration_read_calls")) or 0,
+        "exploration_delta_tokens": _non_neg_int(raw.get("exploration_delta_tokens")) or 0,
+        "phase_transition_detected": raw.get("phase_transition_detected") is True,
+        "auto_signals": auto_signals,
         "updated_at": now_iso,
     }, True
 
@@ -218,6 +346,67 @@ def _prune_stale_sessions(sessions_dir: Path, keep_path: Path, now_dt: datetime)
             continue
 
 
+def _fingerprint_tool_call(call: dict[str, Any]) -> tuple[str, str, bool, bool]:
+    """Return privacy-safe (sig_hash_12, path_hash_12, is_read, is_write) for a tool call."""
+    raw_name = call.get("name")
+    name = raw_name.strip().lower() if isinstance(raw_name, str) else ""
+    args = call.get("args") if isinstance(call.get("args"), dict) else {}
+    try:
+        canonical = json.dumps(args, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    except (TypeError, ValueError):
+        canonical = str(sorted(args.keys()))
+    sig_hash = sha256_text(f"{name}:{canonical}")[:12]
+
+    path_hash = ""
+    for key, val in args.items():
+        if isinstance(key, str) and key.lower() in _PATH_ARG_KEYS and isinstance(val, str) and val.strip():
+            path_hash = sha256_text(val.strip())[:12]
+            break
+
+    return sig_hash, path_hash, name in _READ_TOOLS, name in _WRITE_TOOLS
+
+
+def _is_failed_generic_step(step: dict[str, Any]) -> bool:
+    status = step.get("status")
+    if isinstance(status, str) and status.strip().upper() in _FAILED_STEP_STATUSES:
+        return True
+    content = step.get("content")
+    if isinstance(content, str) and content:
+        if _FAILED_EXIT_RE.search(content[:240]) or _FAILED_PREFIX_RE.search(content[:160]):
+            return True
+    return False
+
+
+def _reset_derived_scan_state(state: dict[str, Any]) -> None:
+    state["byte_offset"] = 0
+    state["last_step_index"] = None
+    state["last_context_tokens"] = None
+    state["last_output_tokens"] = 0
+    state["pending_bytes"] = 0
+    state["cache_field_missing"] = False
+    state["compactions"] = 0
+    state["pending_explicit_compaction"] = False
+    state["recent_deltas"] = []
+    state["recent_max_delta"] = 0
+    state["planner_steps"] = 0
+    state["tool_calls_total"] = 0
+    state["rewind_count"] = 0
+    state["soft_trims"] = 0
+    state["pending_tool_calls"] = []
+    state["recent_tool_outcomes"] = []
+    state["consecutive_tool_failures"] = 0
+    state["last_call_sig"] = ""
+    state["same_call_retry_streak"] = 0
+    state["read_hashes"] = {}
+    state["recent_read_outcomes"] = []
+    state["post_compaction_rereads"] = 0
+    state["recent_truncated"] = []
+    state["exploration_read_calls"] = 0
+    state["exploration_delta_tokens"] = 0
+    state["phase_transition_detected"] = False
+    state["auto_signals"] = []
+
+
 def _tail_transcript(transcript_path: Path, state: dict[str, Any]) -> None:
     raw_lines: list[bytes] = []
     try:
@@ -228,16 +417,7 @@ def _tail_transcript(transcript_path: Path, state: dict[str, Any]) -> None:
             byte_offset = state["byte_offset"]
             if file_size < byte_offset:
                 byte_offset = 0
-                state["byte_offset"] = 0
-                state["last_step_index"] = None
-                state["last_context_tokens"] = None
-                state["last_output_tokens"] = 0
-                state["pending_bytes"] = 0
-                state["cache_field_missing"] = False
-                state["compactions"] = 0
-                state["pending_explicit_compaction"] = False
-                state["recent_deltas"] = []
-                state["recent_max_delta"] = 0
+                _reset_derived_scan_state(state)
             if file_size == byte_offset:
                 return
             handle.seek(byte_offset)
@@ -271,10 +451,12 @@ def _tail_transcript(transcript_path: Path, state: dict[str, Any]) -> None:
         step_type = step.get("type")
         upper_type = step_type.strip().upper() if isinstance(step_type, str) else ""
 
+        step_idx_val: int | None = None
         if "step_index" in step:
             idx = _non_neg_int(step["step_index"])
             if idx is None:
                 continue
+            step_idx_val = idx
             last_idx = state["last_step_index"]
             if last_idx is not None:
                 if idx < last_idx:
@@ -286,6 +468,8 @@ def _tail_transcript(transcript_path: Path, state: dict[str, Any]) -> None:
                     state["last_context_tokens"] = None
                     state["last_output_tokens"] = 0
                     state["pending_bytes"] = 0
+                    state["pending_tool_calls"] = []
+                    state["rewind_count"] = (_non_neg_int(state.get("rewind_count")) or 0) + 1
                 elif idx == last_idx:
                     continue
                 else:
@@ -297,15 +481,112 @@ def _tail_transcript(transcript_path: Path, state: dict[str, Any]) -> None:
             state["compactions"] += 1
             state["pending_explicit_compaction"] = True
 
+        if upper_type == "USER_INPUT":
+            state["pending_tool_calls"] = []
+            state["pending_bytes"] = (_non_neg_int(state.get("pending_bytes")) or 0) + len(raw_line_bytes)
+            continue
+
+        if upper_type == "GENERIC":
+            state["pending_bytes"] = (_non_neg_int(state.get("pending_bytes")) or 0) + len(raw_line_bytes)
+            trunc = step.get("truncated_fields")
+            is_trunc = isinstance(trunc, list) and "content" in trunc
+            rec_trunc = list(state.get("recent_truncated") or [])
+            rec_trunc.append(1 if is_trunc else 0)
+            state["recent_truncated"] = rec_trunc[-TRUNCATED_WINDOW:]
+
+            pending_q = list(state.get("pending_tool_calls") or [])
+            if pending_q:
+                sig_hash, _path_hash, _is_read, _is_write = pending_q.pop(0)
+                state["pending_tool_calls"] = pending_q
+                failed = _is_failed_generic_step(step)
+                outcomes = list(state.get("recent_tool_outcomes") or [])
+                outcomes.append(1 if failed else 0)
+                state["recent_tool_outcomes"] = outcomes[-TOOL_OUTCOME_WINDOW:]
+                if failed:
+                    state["consecutive_tool_failures"] = (
+                        (_non_neg_int(state.get("consecutive_tool_failures")) or 0) + 1
+                    )
+                    if sig_hash == state.get("last_call_sig"):
+                        state["same_call_retry_streak"] = (
+                            (_non_neg_int(state.get("same_call_retry_streak")) or 0) + 1
+                        )
+                    else:
+                        state["last_call_sig"] = sig_hash
+                        state["same_call_retry_streak"] = 1
+                else:
+                    state["consecutive_tool_failures"] = 0
+                    if sig_hash != state.get("last_call_sig"):
+                        state["same_call_retry_streak"] = 0
+                        state["last_call_sig"] = ""
+            continue
+
         if upper_type != "PLANNER_RESPONSE":
-            state["pending_bytes"] = _non_neg_int(state.get("pending_bytes")) or 0
-            state["pending_bytes"] += len(raw_line_bytes)
+            state["pending_bytes"] = (_non_neg_int(state.get("pending_bytes")) or 0) + len(raw_line_bytes)
             continue
 
         state["pending_bytes"] = 0
         out_tok = _non_neg_int(step.get("output_tokens"))
         state["last_output_tokens"] = out_tok or 0
 
+        step_status = step.get("status")
+        if not (isinstance(step_status, str) and step_status.strip().upper() in _FAILED_STEP_STATUSES):
+            state["planner_steps"] = (_non_neg_int(state.get("planner_steps")) or 0) + 1
+
+        raw_calls = step.get("tool_calls")
+        if isinstance(raw_calls, list) and raw_calls:
+            effective_idx = (
+                step_idx_val
+                if step_idx_val is not None
+                else (state["planner_steps"] * 2)
+            )
+            pending_q = list(state.get("pending_tool_calls") or [])
+            read_map = dict(state.get("read_hashes") or {})
+            read_outcomes = list(state.get("recent_read_outcomes") or [])
+            for entry in raw_calls:
+                if not isinstance(entry, dict):
+                    continue
+                state["tool_calls_total"] = (_non_neg_int(state.get("tool_calls_total")) or 0) + 1
+                sig_hash, path_hash, is_read, is_write = _fingerprint_tool_call(entry)
+                pending_q.append([sig_hash, path_hash, is_read, is_write])
+                if is_write:
+                    state["same_call_retry_streak"] = 0
+                    state["last_call_sig"] = ""
+                    if path_hash:
+                        read_map = {
+                            k: v for k, v in read_map.items() if v[1] != path_hash
+                        }
+                    if (
+                        (state.get("exploration_read_calls") or 0) >= 25
+                        or (state.get("exploration_delta_tokens") or 0) >= 80_000
+                    ):
+                        state["phase_transition_detected"] = True
+                    state["exploration_read_calls"] = 0
+                    state["exploration_delta_tokens"] = 0
+                elif is_read:
+                    state["exploration_read_calls"] = (
+                        (_non_neg_int(state.get("exploration_read_calls")) or 0) + 1
+                    )
+                    prev_rec = read_map.get(sig_hash)
+                    if prev_rec is not None:
+                        prev_step_no, _ph, prev_comp = prev_rec
+                        is_redundant = (effective_idx - prev_step_no) >= 3
+                        read_outcomes.append(1 if is_redundant else 0)
+                        if is_redundant and state["compactions"] > prev_comp:
+                            state["post_compaction_rereads"] = (
+                                (_non_neg_int(state.get("post_compaction_rereads")) or 0) + 1
+                            )
+                        # Refresh LRU order
+                        read_map.pop(sig_hash, None)
+                    else:
+                        read_outcomes.append(0)
+                    read_map[sig_hash] = [effective_idx, path_hash, state["compactions"]]
+                    while len(read_map) > MAX_READ_HASHES:
+                        read_map.pop(next(iter(read_map)))
+            state["pending_tool_calls"] = pending_q[-MAX_PENDING_TOOL_CALLS:]
+            state["read_hashes"] = read_map
+            state["recent_read_outcomes"] = read_outcomes[-READ_OUTCOME_WINDOW:]
+
+        prev_model = state.get("model")
         step_model = step.get("model")
         if isinstance(step_model, str) and step_model.strip():
             state["model"] = step_model.strip()
@@ -340,8 +621,65 @@ def _tail_transcript(transcript_path: Path, state: dict[str, Any]) -> None:
                 deltas = deltas[-BURST_WINDOW_SIZE:]
             state["recent_deltas"] = deltas
             state["recent_max_delta"] = max(deltas)
+            if (state.get("exploration_read_calls") or 0) > 0:
+                state["exploration_delta_tokens"] = (
+                    (_non_neg_int(state.get("exploration_delta_tokens")) or 0) + delta
+                )
+        elif (
+            prev_tokens is not None
+            and prev_tokens >= 80_000
+            and prev_model == state.get("model")
+            and ctx_tokens <= int(prev_tokens * 0.88)
+            and (prev_tokens - ctx_tokens) > 15_000
+        ):
+            state["soft_trims"] = (_non_neg_int(state.get("soft_trims")) or 0) + 1
 
         state["last_context_tokens"] = ctx_tokens
+
+
+def _recompute_auto_signals(
+    state: dict[str, Any],
+    invocation_num: int | None,
+) -> list[str]:
+    """Compute deduplicated objective pollution and attention-decay signals."""
+    signals: set[str] = set()
+    tokens = state.get("last_context_tokens") or 0
+    planner_steps = state.get("planner_steps") or 0
+
+    if (planner_steps >= 100 and tokens >= 100_000) or (
+        invocation_num is not None and invocation_num >= 25
+    ):
+        signals.add("long_trajectory")
+
+    tool_outcomes = state.get("recent_tool_outcomes") or []
+    tool_fails = sum(tool_outcomes)
+    if (
+        (state.get("consecutive_tool_failures") or 0) >= 4
+        or (state.get("same_call_retry_streak") or 0) >= 3
+        or (len(tool_outcomes) >= 8 and tool_fails >= 4 and (tool_fails / len(tool_outcomes)) >= 0.50)
+    ):
+        signals.add("tool_thrashing")
+
+    read_outcomes = state.get("recent_read_outcomes") or []
+    rereads = sum(read_outcomes)
+    if (
+        (len(read_outcomes) >= 8 and rereads >= 4 and (rereads / len(read_outcomes)) >= 0.25)
+        or (state.get("post_compaction_rereads") or 0) >= 2
+    ):
+        signals.add("redundant_reads")
+
+    if tokens >= 120_000 and sum(state.get("recent_truncated") or []) >= 3:
+        signals.add("output_noise_pressure")
+
+    if (state.get("rewind_count") or 0) >= 2 and tokens >= 100_000:
+        signals.add("rewind_churn")
+
+    if (state.get("soft_trims") or 0) >= 2:
+        signals.add("soft_trim_loss")
+
+    ordered = sorted(signals)
+    state["auto_signals"] = ordered
+    return ordered
 
 
 def _effective_burst_delta(state: dict[str, Any], last_user_input: Any = None) -> int:
@@ -364,6 +702,7 @@ def _compute_level_and_reason(
     tokens = state["last_context_tokens"]
     window = state["context_window"]
     burst_delta = state["recent_max_delta"] if effective_delta is None else effective_delta
+    auto_signals = state.get("auto_signals") or []
 
     l1_ratio = thresholds["l1_ratio"]
     l2_ratio = thresholds["l2_ratio"]
@@ -377,6 +716,8 @@ def _compute_level_and_reason(
         return 2, "burst_headroom_l2"
     if ratio is not None and ratio >= l1_ratio:
         return 1, "ratio_l1"
+    if len(auto_signals) >= 2:
+        return 1, "objective_degradation_l1"
     return 0, None
 
 
@@ -413,6 +754,12 @@ def _format_system_message(
     ]
     if isinstance(model, str) and model.strip():
         metrics_parts.append(f"model={model.strip()}")
+    planner_steps = state.get("planner_steps") or 0
+    if planner_steps > 0:
+        metrics_parts.append(f"planner_steps={planner_steps}")
+    auto_signals = state.get("auto_signals") or []
+    if auto_signals:
+        metrics_parts.append(f"auto_signals=[{','.join(auto_signals)}]")
     if include_delta_compactions:
         metrics_parts.append(f"recent_max_delta={state['recent_max_delta']}")
         metrics_parts.append(f"compactions={state['compactions']}")
@@ -450,6 +797,11 @@ def _build_notification(
             f"minimal safe step, run `{assess_cmd}`, and ask whether to hand off now "
             "(or proceed if standing authorization exists)."
         )
+    elif level == 1 and reason == "objective_degradation_l1":
+        guidance = (
+            "Multiple objective context-pollution or drift signals detected. "
+            f"ACTION: Run `{assess_cmd}` and offer a clean context-handoff at the next safe boundary."
+        )
     else:
         guidance = (
             "Approaching pre-compaction handoff zone. "
@@ -471,22 +823,31 @@ def _build_notification(
 
 def _build_quality_check_notification(
     state: dict[str, Any],
-    qc_tokens: int,
+    qc_reason: str,
+    qc_detail: str,
     conv_id: str,
     data_dir: Path | None = None,
 ) -> dict[str, Any]:
     window_source = state.get("window_source") or "unknown"
     assess_cmd = _assess_command(conv_id, data_dir)
-    guidance = (
-        "Long context quality self-check (one-shot). "
-        "ACTION: Silently check for stale exploration noise, phase transition, or drift "
-        "(repeating failures, forgetting constraints, conflating VERIFIED/UNVERIFIED). "
-        "If clean, stay silent. Otherwise run "
-        f"`{assess_cmd} --degradation-signals <n>` and offer a clean context-handoff."
-    )
+    if qc_reason == "quality_check_tokens":
+        guidance = (
+            "Long context quality self-check (one-shot). "
+            "ACTION: Silently check for stale exploration noise, phase transition, or drift "
+            "(repeating failures, forgetting constraints, conflating VERIFIED/UNVERIFIED). "
+            "If clean, stay silent. Otherwise run "
+            f"`{assess_cmd} --degradation-signals <n>` and offer a clean context-handoff."
+        )
+    else:
+        guidance = (
+            "Objective context-health check triggered. "
+            "ACTION: Inspect for pollution/drift; if clean, continue normally. Otherwise run "
+            f"`{assess_cmd} --degradation-signals <n>` and offer a clean context-handoff."
+        )
+    detail_part = f", {qc_detail}" if qc_detail else ""
     header = (
         "CONTEXT HANDOFF QUALITY CHECK "
-        f"(reason=quality_check_tokens, threshold={qc_tokens}, window_source={window_source})"
+        f"(reason={qc_reason}{detail_part}, window_source={window_source})"
     )
     return _format_system_message(header, state, guidance)
 
@@ -563,6 +924,7 @@ def _handle_pre_invocation(payload: dict[str, Any], conv_id: str) -> dict[str, A
             _tail_transcript(Path(transcript_raw).expanduser(), state)
 
         _refresh_window_and_ratio(state, cfg)
+        _recompute_auto_signals(state, invocation_num)
         thresholds = resolve_monitoring_thresholds(cfg=cfg)
         eff_delta = _effective_burst_delta(state, last_user_input)
 
@@ -572,15 +934,23 @@ def _handle_pre_invocation(payload: dict[str, Any], conv_id: str) -> dict[str, A
         prev_level = state["last_level"]
         should_notify = False
         should_quality_check = False
-        qc_threshold: int | None = None
+        qc_reason = ""
+        qc_detail = ""
+        emitted_qc = list(state.get("emitted_qc_reasons") or [])
 
         if level > prev_level:
             should_notify = True
             state["last_level"] = level
+            if "quality_check_tokens" not in emitted_qc:
+                emitted_qc.append("quality_check_tokens")
+            state["emitted_qc_reasons"] = emitted_qc
             state["quality_check_emitted"] = True
             state["turns_since_notice"] = 0
         elif level >= 2:
             state["last_level"] = 2
+            if "quality_check_tokens" not in emitted_qc:
+                emitted_qc.append("quality_check_tokens")
+            state["emitted_qc_reasons"] = emitted_qc
             state["quality_check_emitted"] = True
             ratio = state["context_ratio"]
             last_notified_ratio = state["last_notified_ratio"]
@@ -593,6 +963,7 @@ def _handle_pre_invocation(payload: dict[str, Any], conv_id: str) -> dict[str, A
                     eff_delta,
                     thresholds["burst_l2_ratio"],
                 )
+                or (state["compactions"] >= 1 and (state.get("post_compaction_rereads") or 0) >= 2)
             )
             ratio_jumped = bool(
                 high_pressure_l2
@@ -615,21 +986,60 @@ def _handle_pre_invocation(payload: dict[str, Any], conv_id: str) -> dict[str, A
                     state["turns_since_notice"] = 0
         elif level == 1:
             state["last_level"] = 1
+            if "quality_check_tokens" not in emitted_qc:
+                emitted_qc.append("quality_check_tokens")
+            state["emitted_qc_reasons"] = emitted_qc
             state["quality_check_emitted"] = True
         else:
             state["last_level"] = 0
             state["turns_since_notice"] = 0
-            if not state["quality_check_emitted"]:
+            cur_tokens = state["last_context_tokens"]
+            new_sig = next(
+                (s for s in state["auto_signals"] if f"signal:{s}" not in emitted_qc),
+                None,
+            )
+            if new_sig is not None:
+                should_quality_check = True
+                qc_reason = f"objective_signal:{new_sig}"
+                qc_detail = f"signals={len(state['auto_signals'])}"
+                emitted_qc.append(f"signal:{new_sig}")
+                reason = qc_reason
+            elif (
+                state.get("phase_transition_detected")
+                and "phase_transition" not in emitted_qc
+            ):
+                should_quality_check = True
+                qc_reason = "stale_exploration_phase"
+                qc_detail = "phase=read_to_write"
+                emitted_qc.append("phase_transition")
+                reason = qc_reason
+            elif "quality_check_tokens" not in emitted_qc:
                 qc_threshold = resolve_quality_check_tokens(cfg=cfg)
-                cur_tokens = state["last_context_tokens"]
                 if (
                     qc_threshold is not None
                     and cur_tokens is not None
                     and cur_tokens >= qc_threshold
                 ):
                     should_quality_check = True
-                    state["quality_check_emitted"] = True
-                    reason = "quality_check_tokens"
+                    qc_reason = "quality_check_tokens"
+                    qc_detail = f"threshold={qc_threshold}"
+                    emitted_qc.append("quality_check_tokens")
+                    reason = qc_reason
+            if not should_quality_check and "quality_check_steps" not in emitted_qc:
+                qc_steps = resolve_quality_check_steps(cfg=cfg)
+                if (
+                    qc_steps is not None
+                    and (state.get("planner_steps") or 0) >= qc_steps
+                    and (cur_tokens or 0) >= 60_000
+                ):
+                    should_quality_check = True
+                    qc_reason = "quality_check_steps"
+                    qc_detail = f"threshold_steps={qc_steps}"
+                    emitted_qc.append("quality_check_steps")
+                    reason = qc_reason
+            if should_quality_check:
+                state["emitted_qc_reasons"] = emitted_qc
+                state["quality_check_emitted"] = True
 
         state["last_trigger_reason"] = reason
         if should_notify and level >= 2:
@@ -642,9 +1052,9 @@ def _handle_pre_invocation(payload: dict[str, Any], conv_id: str) -> dict[str, A
 
         if should_notify:
             response_holder[0] = _build_notification(level, reason, state, conv_id, data_dir)
-        elif should_quality_check and qc_threshold is not None:
+        elif should_quality_check and qc_reason:
             response_holder[0] = _build_quality_check_notification(
-                state, qc_threshold, conv_id, data_dir
+                state, qc_reason, qc_detail, conv_id, data_dir
             )
         else:
             response_holder[0] = {}
