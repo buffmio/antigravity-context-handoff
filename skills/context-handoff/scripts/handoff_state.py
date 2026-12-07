@@ -192,6 +192,38 @@ def record_blocked(
     return locked_update_json(state_path, _updater)
 
 
+_DISPATCH_NON_ALLOCATABLE_STATES = frozenset(
+    {"DISPATCHED", "VISIBLE", "VERIFIED", "ARCHIVED"}
+)
+
+
+def can_allocate_destination(state: dict[str, Any]) -> tuple[bool, str | None]:
+    """Return (allowed, reason) for creating a new destination conversation on a transaction.
+
+    Allows fresh/PREPARED state or BLOCKED state ONLY when no destination.id has been allocated yet.
+    """
+    existing_lifecycle = state.get("lifecycle_state")
+    if existing_lifecycle in _DISPATCH_NON_ALLOCATABLE_STATES:
+        return (
+            False,
+            f"Cannot dispatch handoff_id={state.get('handoff_id')!r} from lifecycle_state={existing_lifecycle!r}",
+        )
+    dest = state.get("destination")
+    existing_dest_id = (
+        dest.get("id").strip()
+        if isinstance(dest, dict) and isinstance(dest.get("id"), str) and dest.get("id").strip()
+        else None
+    )
+    if existing_dest_id is not None:
+        return (
+            False,
+            f"Cannot allocate a second destination for handoff_id={state.get('handoff_id')!r}: "
+            f"destination {existing_dest_id!r} already exists (lifecycle_state={existing_lifecycle!r}); "
+            "create a new handoff_id instead",
+        )
+    return True, None
+
+
 def record_dispatched(
     state_path: Path,
     *,
@@ -210,11 +242,9 @@ def record_dispatched(
     now_iso = utc_now_iso()
 
     def _updater(current: dict[str, Any]) -> dict[str, Any]:
-        existing_lifecycle = current.get("lifecycle_state")
-        if existing_lifecycle in {"DISPATCHED", "VISIBLE", "VERIFIED", "ARCHIVED"}:
-            raise ValueError(
-                f"Cannot dispatch handoff_id={handoff_id!r} from lifecycle_state={existing_lifecycle!r}"
-            )
+        allowed, deny_reason = can_allocate_destination(current)
+        if not allowed:
+            raise ValueError(deny_reason or f"Cannot dispatch handoff_id={handoff_id!r}")
         updated = _ensure_v2_scaffold(current, now_iso)
         updated["handoff_id"] = handoff_id
         updated["chain_id"] = chain_id
@@ -260,10 +290,14 @@ def record_visibility(
         updated["destination"]["transcript_path"] = transcript_path
         updated["destination"]["visibility_blockers"] = [] if verified else [str(b) for b in blockers]
         if verified:
-            if (
+            can_promote_visible = (
                 updated.get("lifecycle_state") in {"PREPARED", "DISPATCHED"}
-                and updated["handshake"].get("status") is None
-            ):
+                or (
+                    updated.get("lifecycle_state") == "BLOCKED"
+                    and updated.get("block_reason") == "visibility"
+                )
+            )
+            if can_promote_visible and updated["handshake"].get("status") is None:
                 updated["lifecycle_state"] = "VISIBLE"
                 updated["block_reason"] = None
                 updated.pop("blockers", None)

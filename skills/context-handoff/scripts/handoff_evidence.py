@@ -143,6 +143,7 @@ class AntigravityTranscriptLedger:
         self.pending_explicit_compaction: bool = False
         self.tool_calls: int = 0
         self.model: str | None = None
+        self.last_token_model: str | None = None
 
     def observe_step(self, step: dict[str, Any]) -> None:
         """Validate and fold one Antigravity transcript step into the ledger."""
@@ -168,6 +169,7 @@ class AntigravityTranscriptLedger:
                     # misclassified as a lossy compaction drop.
                     self.pending_explicit_compaction = False
                     self.latest_context_tokens = None
+                    self.last_token_model = None
                     self.rewind_count += 1
                 elif step_index == self.last_step_index:
                     if upper_type == "PLANNER_RESPONSE" or explicit_compaction:
@@ -206,8 +208,9 @@ class AntigravityTranscriptLedger:
         self.planner_steps += 1
 
         model = step.get("model")
-        if isinstance(model, str) and model.strip():
-            self.model = model.strip()
+        cur_model = model.strip() if isinstance(model, str) and model.strip() else None
+        if cur_model is not None:
+            self.model = cur_model
 
         raw_tool_calls = step.get("tool_calls")
         if raw_tool_calls is not None:
@@ -238,9 +241,16 @@ class AntigravityTranscriptLedger:
             if self.pending_explicit_compaction:
                 # Explicit CHECKPOINT/COMPACT step already recorded this compaction.
                 self.pending_explicit_compaction = False
-            elif is_compaction_drop(self.latest_context_tokens, context_tokens):
+            elif is_compaction_drop(
+                self.latest_context_tokens,
+                context_tokens,
+                prev_model=self.last_token_model,
+                cur_model=cur_model,
+            ):
                 self.compactions += 1
             self.latest_context_tokens = context_tokens
+            if cur_model is not None:
+                self.last_token_model = cur_model
             if (
                 self.peak_context_tokens is None
                 or context_tokens > self.peak_context_tokens

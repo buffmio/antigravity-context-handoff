@@ -91,10 +91,12 @@ _PATH_ARG_KEYS = frozenset({
     "filepath",
     "targetfile",
     "target_file",
+    "absolutepath",
     "absolute_path",
     "directorypath",
     "searchpath",
 })
+_STEP_TYPE_PEEK_RE = re.compile(r'"type"\s*:\s*"([^"]{1,64})"')
 _FAILED_STEP_STATUSES = frozenset({"CANCELLED", "CANCELED", "FAILED", "ERROR"})
 _FAILED_EXIT_RE = re.compile(r"Command exited with code [1-9]\d*")
 _FAILED_PREFIX_RE = re.compile(r"^(?:Error:|Traceback \(most recent call last\):)", re.MULTILINE)
@@ -123,6 +125,8 @@ def _default_state(now_iso: str) -> dict[str, Any]:
         "last_notified_ratio": None,
         "recent_deltas": [],
         "recent_max_delta": 0,
+        "effective_burst_delta": 0,
+        "skip_to_newline": False,
         "last_level": 0,
         "quality_check_emitted": False,
         "emitted_qc_reasons": [],
@@ -282,6 +286,8 @@ def _normalize_state(raw: Any, now_iso: str) -> tuple[dict[str, Any], bool]:
         "last_notified_ratio": last_notified_ratio,
         "recent_deltas": recent_deltas,
         "recent_max_delta": recent_max_delta,
+        "effective_burst_delta": _non_neg_int(raw.get("effective_burst_delta")) or recent_max_delta,
+        "skip_to_newline": raw.get("skip_to_newline") is True,
         "last_level": last_level,
         "quality_check_emitted": raw.get("quality_check_emitted") is True or bool(emitted_qc_reasons),
         "emitted_qc_reasons": emitted_qc_reasons,
@@ -448,6 +454,8 @@ def _reset_derived_scan_state(state: dict[str, Any]) -> None:
     state["last_notified_ratio"] = None
     state["recent_deltas"] = []
     state["recent_max_delta"] = 0
+    state["effective_burst_delta"] = 0
+    state["skip_to_newline"] = False
     state["last_level"] = 0
     state["quality_check_emitted"] = False
     state["emitted_qc_reasons"] = []
@@ -475,8 +483,8 @@ def _reset_derived_scan_state(state: dict[str, Any]) -> None:
 
 
 def _tail_transcript(transcript_path: Path, state: dict[str, Any]) -> tuple[bool, bool]:
-    raw_entries: list[bytes | None] = []
-    caught_up = True
+    raw_entries: list[bytes | tuple[str, int, str]] = []
+    hit_byte_cap = False
     saw_user_input = False
     try:
         if not transcript_path.is_file():
@@ -488,17 +496,32 @@ def _tail_transcript(transcript_path: Path, state: dict[str, Any]) -> tuple[bool
                 byte_offset = 0
                 _reset_derived_scan_state(state)
             if file_size == byte_offset:
-                return True, False
+                return not bool(state.get("skip_to_newline")), False
             handle.seek(byte_offset)
             consumed = 0
+            if state.get("skip_to_newline"):
+                while consumed < MAX_TAIL_BYTES_PER_CALL:
+                    chunk = handle.readline(min(MAX_LINE_BYTES, MAX_TAIL_BYTES_PER_CALL - consumed))
+                    if not chunk:
+                        break
+                    consumed += len(chunk)
+                    if chunk.endswith(b"\n"):
+                        state["skip_to_newline"] = False
+                        break
+                if state.get("skip_to_newline"):
+                    state["byte_offset"] = byte_offset + consumed
+                    return False, False
             while consumed < MAX_TAIL_BYTES_PER_CALL:
                 raw_line = handle.readline(MAX_LINE_BYTES + 1)
                 if not raw_line:
                     break
                 if len(raw_line) > MAX_LINE_BYTES:
+                    peek_text = raw_line[:512].decode("utf-8", errors="replace")
+                    peek_match = _STEP_TYPE_PEEK_RE.search(peek_text)
+                    peek_type = peek_match.group(1).strip().upper() if peek_match else ""
                     discarded = len(raw_line)
                     found_newline = raw_line.endswith(b"\n")
-                    while not found_newline:
+                    while not found_newline and (consumed + discarded) < MAX_TAIL_BYTES_PER_CALL:
                         chunk = handle.readline(MAX_LINE_BYTES)
                         if not chunk:
                             break
@@ -507,29 +530,53 @@ def _tail_transcript(transcript_path: Path, state: dict[str, Any]) -> tuple[bool
                             found_newline = True
                             break
                     if not found_newline:
-                        # Incomplete oversized trailing line; stop before consuming it.
+                        if (consumed + discarded) >= MAX_TAIL_BYTES_PER_CALL:
+                            # Single oversized line exceeds per-call byte cap; advance safely and continue next call.
+                            consumed += discarded
+                            state["skip_to_newline"] = True
+                            hit_byte_cap = True
+                            raw_entries.append(("oversized", discarded, peek_type))
+                        # Otherwise incomplete oversized trailing line at EOF; stop before consuming it.
                         break
                     consumed += discarded
-                    raw_entries.append(None)
+                    raw_entries.append(("oversized", discarded, peek_type))
                     continue
                 if not raw_line.endswith(b"\n"):
-                    # Incomplete trailing line; stop before consuming it.
+                    # Incomplete trailing line at EOF; stop before consuming it without suppressing prior alerts.
                     break
                 raw_entries.append(raw_line)
                 consumed += len(raw_line)
+            if consumed >= MAX_TAIL_BYTES_PER_CALL and (byte_offset + consumed) < file_size:
+                hit_byte_cap = True
             if consumed == 0:
-                return state["byte_offset"] >= file_size, False
+                return not hit_byte_cap, False
             state["byte_offset"] = byte_offset + consumed
-            caught_up = state["byte_offset"] >= file_size
+            caught_up = not hit_byte_cap
     except OSError:
         return True, False
 
-    for raw_line_bytes in raw_entries:
-        if raw_line_bytes is None:
+    for raw_entry in raw_entries:
+        if isinstance(raw_entry, tuple):
+            _, discarded_bytes, peek_type = raw_entry
+            if peek_type == "PLANNER_RESPONSE":
+                state["pending_bytes"] = 0
+                state["pending_tool_calls"] = []
+                continue
+            state["pending_bytes"] = (_non_neg_int(state.get("pending_bytes")) or 0) + discarded_bytes
             rec_trunc = list(state.get("recent_truncated") or [])
             rec_trunc.append(1)
             state["recent_truncated"] = rec_trunc[-TRUNCATED_WINDOW:]
+            if peek_type in {"GENERIC", ""}:
+                pending_q = list(state.get("pending_tool_calls") or [])
+                if pending_q:
+                    pending_q.pop(0)
+                    state["pending_tool_calls"] = pending_q
+                    outcomes = list(state.get("recent_tool_outcomes") or [])
+                    outcomes.append(0)
+                    state["recent_tool_outcomes"] = outcomes[-TOOL_OUTCOME_WINDOW:]
             continue
+
+        raw_line_bytes = raw_entry
 
         stripped = raw_line_bytes.decode("utf-8", errors="replace").strip()
         if not stripped:
@@ -580,6 +627,7 @@ def _tail_transcript(transcript_path: Path, state: dict[str, Any]) -> tuple[bool
                     state["read_hashes"] = {
                         k: v for k, v in (state.get("read_hashes") or {}).items() if v[0] < idx
                     }
+                    state["recent_read_outcomes"] = []
                     state["recent_tool_outcomes"] = []
                     state["consecutive_tool_failures"] = 0
                     state["same_call_retry_streak"] = 0
@@ -587,6 +635,9 @@ def _tail_transcript(transcript_path: Path, state: dict[str, Any]) -> tuple[bool
                     state["recent_truncated"] = []
                     state["recent_deltas"] = []
                     state["recent_max_delta"] = 0
+                    state["effective_burst_delta"] = 0
+                    state["last_level"] = 0
+                    state["last_notified_ratio"] = None
                     state["exploration_read_calls"] = 0
                     state["exploration_delta_tokens"] = 0
                     state["phase_transition_detected"] = False
@@ -671,6 +722,9 @@ def _tail_transcript(transcript_path: Path, state: dict[str, Any]) -> tuple[bool
             or prev_step_model == cur_step_model
         )
 
+        if not same_step_model:
+            state["seen_cache_field"] = False
+
         # First settle token accounting and exploration_delta_tokens using prev_step_was_read.
         inp = _non_neg_int(step.get("input_tokens"))
         cached = _non_neg_int(step.get("cache_read_tokens"))
@@ -692,7 +746,12 @@ def _tail_transcript(transcript_path: Path, state: dict[str, Any]) -> tuple[bool
             if state.get("pending_explicit_compaction"):
                 state["pending_explicit_compaction"] = False
                 compacted_this_step = True
-            elif same_step_model and is_compaction_drop(prev_tokens, ctx_tokens):
+            elif is_compaction_drop(
+                prev_tokens,
+                ctx_tokens,
+                prev_model=prev_step_model,
+                cur_model=cur_step_model,
+            ):
                 _record_compaction(state, step_idx_val)
                 compacted_this_step = True
 
@@ -927,7 +986,11 @@ def _format_system_message(
                     parts.append(f"auto_signals=[{','.join(auto_signals)}]")
         if include_delta_compactions:
             if not core_only:
-                parts.append(f"recent_max_delta={state['recent_max_delta']}")
+                delta_shown = max(
+                    _non_neg_int(state.get("recent_max_delta")) or 0,
+                    _non_neg_int(state.get("effective_burst_delta")) or 0,
+                )
+                parts.append(f"recent_max_delta={delta_shown}")
             parts.append(f"compactions={state['compactions']}")
         return ", ".join(parts)
 
@@ -1122,6 +1185,7 @@ def _handle_pre_invocation(payload: dict[str, Any], conv_id: str) -> dict[str, A
             else None
         )
         eff_delta = _effective_burst_delta(state, burst_user_input)
+        state["effective_burst_delta"] = eff_delta
 
         level, reason = _compute_level_and_reason(
             state, thresholds, effective_delta=eff_delta

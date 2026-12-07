@@ -450,6 +450,43 @@ def resolve_quality_check_steps(
     return DEFAULT_QUALITY_CHECK_STEPS
 
 
+def _strip_provider_prefix(model_lower: str) -> str:
+    for provider_prefix in _PROVIDER_PREFIXES:
+        if model_lower.startswith(provider_prefix):
+            return model_lower[len(provider_prefix) :]
+    return model_lower
+
+
+def _match_context_window(
+    model_lower: str,
+    entries: list[tuple[str, int]],
+) -> int | None:
+    """Resolve context window using exact match then boundary-safe longest prefix."""
+    norm_model = _strip_provider_prefix(model_lower)
+    candidates = [model_lower] if norm_model == model_lower else [model_lower, norm_model]
+
+    exact_map: dict[str, int] = {k: v for k, v in entries}
+    for cand in candidates:
+        if cand in exact_map:
+            return exact_map[cand]
+
+    best_len = -1
+    best_val: int | None = None
+    for cand in candidates:
+        for prefix, window in entries:
+            if not prefix or not cand.startswith(prefix):
+                continue
+            # Require end or non-alphanumeric boundary for non-hyphenated prefixes
+            # so 'gpt-5' does not accidentally match 'gpt-50'.
+            if not prefix.endswith("-") and len(cand) > len(prefix):
+                if cand[len(prefix)].isalnum():
+                    continue
+            if len(prefix) > best_len:
+                best_len = len(prefix)
+                best_val = window
+    return best_val
+
+
 def resolve_context_window(
     model: str | None,
     data_dir: Path | None = None,
@@ -472,51 +509,22 @@ def resolve_context_window(
                     base_window = exact
                     base_source = "config_file"
                 else:
-                    lowered_map: dict[str, int] = {}
+                    config_entries: list[tuple[str, int]] = []
                     for key, raw_val in windows.items():
                         val = _positive_int(raw_val)
-                        if isinstance(key, str) and val is not None:
-                            lowered_map[key.strip().lower()] = val
-                    if model_lower in lowered_map:
-                        base_window = lowered_map[model_lower]
+                        if isinstance(key, str) and key.strip() and val is not None:
+                            config_entries.append((key.strip().lower(), val))
+                    matched_cfg = _match_context_window(model_lower, config_entries)
+                    if matched_cfg is not None:
+                        base_window = matched_cfg
                         base_source = "config_file"
-                    else:
-                        best_prefix_len = -1
-                        best_val: int | None = None
-                        for prefix, val in lowered_map.items():
-                            if (
-                                prefix
-                                and model_lower.startswith(prefix)
-                                and len(prefix) > best_prefix_len
-                            ):
-                                best_prefix_len = len(prefix)
-                                best_val = val
-                        if best_val is not None:
-                            base_window = best_val
-                            base_source = "config_file"
 
             if base_window is None:
-                norm_model = model_lower
-                for provider_prefix in _PROVIDER_PREFIXES:
-                    if norm_model.startswith(provider_prefix):
-                        norm_model = norm_model[len(provider_prefix) :]
-                        break
-                best_builtin_len = -1
-                best_builtin_val: int | None = None
-                for prefix, window in MODEL_CONTEXT_WINDOWS:
-                    if not norm_model.startswith(prefix):
-                        continue
-                    # For non-hyphenated short prefixes (e.g. 'gpt-5'), require end or separator boundary
-                    # so 'gpt-5' does not accidentally match 'gpt-50'.
-                    if not prefix.endswith("-") and len(norm_model) > len(prefix):
-                        next_ch = norm_model[len(prefix)]
-                        if next_ch.isalnum():
-                            continue
-                    if len(prefix) > best_builtin_len:
-                        best_builtin_len = len(prefix)
-                        best_builtin_val = window
-                if best_builtin_val is not None:
-                    base_window = best_builtin_val
+                matched_builtin = _match_context_window(
+                    model_lower, list(MODEL_CONTEXT_WINDOWS)
+                )
+                if matched_builtin is not None:
+                    base_window = matched_builtin
                     base_source = "builtin_default"
 
     compact_override = os.environ.get("AGY_CLI_AUTO_COMPACT_OVERRIDE", "").strip()
@@ -546,8 +554,22 @@ def is_explicit_compaction_step(step: dict[str, Any]) -> bool:
     return True
 
 
-def is_compaction_drop(prev_tokens: int | None, cur_tokens: int) -> bool:
-    """Return True if occupancy drops sharply enough (>=50k & <=65%) to indicate compaction."""
+def is_compaction_drop(
+    prev_tokens: int | None,
+    cur_tokens: int,
+    *,
+    prev_model: str | None = None,
+    cur_model: str | None = None,
+) -> bool:
+    """Return True if occupancy drops sharply enough (>=50k & <=65%) on the same model."""
+    if (
+        isinstance(prev_model, str)
+        and isinstance(cur_model, str)
+        and prev_model.strip()
+        and cur_model.strip()
+        and prev_model.strip() != cur_model.strip()
+    ):
+        return False
     return (
         type(prev_tokens) is int
         and type(cur_tokens) is int
@@ -614,18 +636,7 @@ def extract_json_objects(value: Any) -> Iterator[dict[str, Any]]:
         try:
             parsed = json.loads(stripped)
         except json.JSONDecodeError:
-            found_any = False
-            for line in stripped.splitlines():
-                line_s = line.strip()
-                if not line_s or line_s[0] not in "{[\"":
-                    continue
-                try:
-                    parsed_line = json.loads(line_s)
-                except json.JSONDecodeError:
-                    continue
-                found_any = True
-                yield from extract_json_objects(parsed_line)
-            if not found_any and "{" in stripped:
+            if "{" in stripped:
                 yield from _iter_embedded_json_objects(stripped)
         else:
             yield from extract_json_objects(parsed)

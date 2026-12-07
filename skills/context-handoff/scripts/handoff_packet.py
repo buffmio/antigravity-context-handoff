@@ -421,6 +421,15 @@ def _is_benign_secret_match(secret_name: str, match: re.Match[str]) -> bool:
     return False
 
 
+def extract_source_archival(sections: dict[str, str]) -> str | None:
+    """Extract normalized 'Source archival' field from parsed Handoff State section."""
+    state_body = _strip_fenced_blocks(sections.get("Handoff State", ""))
+    if not state_body.strip():
+        return None
+    val = _extract_field_value(state_body, "Source archival")
+    return val.lower() if val else None
+
+
 def validate_packet_text(
     text: str,
     *,

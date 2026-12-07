@@ -40,7 +40,7 @@ _MARKER_TO_STATUS: dict[str, str] = {
 _MARKER_LINE_RE = re.compile(
     r"^\s*(HANDOFF VERIFIED|HANDOFF REGRESSION|HANDOFF NEEDS COMPATIBLE PERMISSIONS)\s*$"
 )
-_CONFIRM_CMD_RE = re.compile(r"\bconfirm\b")
+_CONFIRM_CMD_RE = re.compile(r"(?i)handoff_cli\.py\b[^\n]*\bconfirm\b")
 _FENCE_OPEN_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _MAX_HTTP_RESPONSE_BYTES = 16 * 1024 * 1024
@@ -491,7 +491,7 @@ def scan_destination_handshake(
     confirm_pending_in_turn = False
     full_contents: dict[int, str] | None = None
     detected: dict[str, Any] | None = None
-    deterministic_failure: dict[str, Any] | None = None
+    last_confirm: dict[str, Any] | None = None
 
     for step in steps:
         step_type = step.get("type")
@@ -523,10 +523,10 @@ def scan_destination_handshake(
                     if match:
                         marker = match.group(1)
                         marker_status = _MARKER_TO_STATUS[marker]
-                        # Never let untrusted prose override a deterministic confirm failure.
+                        # Never let untrusted prose contradict the latest deterministic confirm status.
                         if (
-                            deterministic_failure is not None
-                            and marker_status == "verified"
+                            last_confirm is not None
+                            and marker_status != last_confirm["status"]
                         ):
                             continue
                         preserve_perms = bool(
@@ -566,10 +566,7 @@ def scan_destination_handshake(
                         "step_index": step.get("step_index"),
                     }
                     detected = entry
-                    if status in {"regression", "needs-compatible-permissions"}:
-                        deterministic_failure = entry
-                    elif status == "verified":
-                        deterministic_failure = None
+                    last_confirm = entry
 
     return detected
 

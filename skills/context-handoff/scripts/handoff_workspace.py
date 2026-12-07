@@ -346,6 +346,60 @@ def format_workspace_compatibility_desc(ws_info: dict[str, Any]) -> str:
     return "needs-compatible-workspace (outside declared workspace roots)"
 
 
+_GIT_WORKSPACE_KINDS = frozenset({"primary git checkout", "linked worktree"})
+
+
+def _compare_git_fingerprints(
+    expected: dict[str, Any],
+    observed: dict[str, Any],
+    *,
+    tracked_path: str | None = None,
+) -> list[str]:
+    """Compare git branch/head/diff/porcelain fingerprints; fail closed on missing git digests."""
+    mismatches: list[str] = []
+    is_git = expected.get("workspace_kind") in _GIT_WORKSPACE_KINDS
+
+    def _fmt(field: str, detail: str) -> str:
+        if tracked_path is not None:
+            return f"tracked_repo_mismatch: {tracked_path} {field} {detail}"
+        return f"{field}_mismatch: {detail}"
+
+    exp_branch = expected.get("branch")
+    if exp_branch is not None and observed.get("branch") != exp_branch:
+        mismatches.append(_fmt("branch", f"expected {exp_branch!r}, got {observed.get('branch')!r}"))
+
+    exp_head = expected.get("head")
+    if exp_head is not None and observed.get("head") != exp_head:
+        mismatches.append(_fmt("head", f"expected {exp_head!r}, got {observed.get('head')!r}"))
+    elif (
+        is_git
+        and "head" in expected
+        and exp_head is None
+        and observed.get("head") is not None
+    ):
+        mismatches.append(
+            _fmt("head", f"expected unborn HEAD (None), got {observed.get('head')!r}")
+        )
+
+    for digest_field in ("diff_sha256", "porcelain_sha256"):
+        exp_digest = expected.get(digest_field)
+        obs_digest = observed.get(digest_field)
+        if exp_digest is not None:
+            if obs_digest != exp_digest:
+                mismatches.append(
+                    _fmt(digest_field, f"expected {exp_digest!r}, got {obs_digest!r}")
+                )
+        elif is_git and digest_field in expected:
+            mismatches.append(
+                _fmt(
+                    digest_field,
+                    f"source fingerprint unavailable (None; observed {obs_digest!r})",
+                )
+            )
+
+    return mismatches
+
+
 def _compare_tracked_repos(
     expected_ws: dict[str, Any],
     observed_ws: dict[str, Any],
@@ -370,21 +424,12 @@ def _compare_tracked_repos(
         if exp.get("exists") is True and obs.get("exists") is not True:
             mismatches.append(f"tracked_repo_mismatch: {exp_path} is missing")
             continue
-        for field in ("workspace_kind", "branch", "head", "diff_sha256", "porcelain_sha256"):
-            exp_val = exp.get(field)
-            if exp_val is not None and obs.get(field) != exp_val:
-                mismatches.append(
-                    f"tracked_repo_mismatch: {exp_path} {field} expected {exp_val!r}, got {obs.get(field)!r}"
-                )
-        if (
-            exp.get("workspace_kind") in {"primary git checkout", "linked worktree"}
-            and "head" in exp
-            and exp.get("head") is None
-            and obs.get("head") is not None
-        ):
+        exp_kind = exp.get("workspace_kind")
+        if exp_kind is not None and obs.get("workspace_kind") != exp_kind:
             mismatches.append(
-                f"tracked_repo_mismatch: {exp_path} head expected unborn HEAD (None), got {obs.get('head')!r}"
+                f"tracked_repo_mismatch: {exp_path} workspace_kind expected {exp_kind!r}, got {obs.get('workspace_kind')!r}"
             )
+        mismatches.extend(_compare_git_fingerprints(exp, obs, tracked_path=exp_path))
     return mismatches
 
 
@@ -475,35 +520,7 @@ def compare_workspace(
                     f"path_mismatch: expected {exp_resolved}, got {observed_cwd}"
                 )
 
-    if expected_branch is not None and observed_ws.get("branch") != expected_branch:
-        mismatches.append(
-            f"branch_mismatch: expected {expected_branch!r}, "
-            f"got {observed_ws.get('branch')!r}"
-        )
-    if expected_head is not None and observed_ws.get("head") != expected_head:
-        mismatches.append(
-            f"head_mismatch: expected {expected_head!r}, "
-            f"got {observed_ws.get('head')!r}"
-        )
-    elif (
-        expected_kind in {"primary git checkout", "linked worktree"}
-        and "head" in expected_ws
-        and expected_head is None
-        and observed_ws.get("head") is not None
-    ):
-        mismatches.append(
-            f"head_mismatch: expected unborn HEAD (None), got {observed_ws.get('head')!r}"
-        )
-    if expected_diff is not None and observed_ws.get("diff_sha256") != expected_diff:
-        mismatches.append(
-            f"diff_sha256_mismatch: expected {expected_diff!r}, "
-            f"got {observed_ws.get('diff_sha256')!r}"
-        )
-    if expected_porcelain is not None and observed_ws.get("porcelain_sha256") != expected_porcelain:
-        mismatches.append(
-            f"porcelain_sha256_mismatch: expected {expected_porcelain!r}, "
-            f"got {observed_ws.get('porcelain_sha256')!r}"
-        )
+    mismatches.extend(_compare_git_fingerprints(expected_ws, observed_ws))
     mismatches.extend(_compare_tracked_repos(expected_ws, observed_ws, observed_cwd))
 
     return mismatches
