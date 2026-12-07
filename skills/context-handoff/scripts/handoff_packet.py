@@ -189,7 +189,10 @@ _HARDCODED_PERMS_CONFIRM_RE = re.compile(
     r"(?:[^\n`\\]|\\[^\r\n]|\\\r?\n)*?(?<!\[)--permissions-verified\b"
 )
 _NON_NULL_SAVINGS_RE = re.compile(
-    r"""(?i)\bsavings_percent\s*[:=]\s*(?!(?P<q>[`"']?)(?:null|none)(?P=q)(?=$|[\s,;.)\]]))[^\s,;)]+"""
+    r"""(?i)\bsavings_percent\s*[:=]\s*"""
+    r"""(?!(?P<q>[`"']?)(?:null|none)(?P=q)[`"'*]*"""
+    r"""(?=$|[\s,;.:!?|)\]}>、，。；：！？（）【】「」『』《》“”‘’]))"""
+    r"""[^\s,;)]+"""
 )
 _FILTERED_SECRET_NAMES = frozenset(
     {
