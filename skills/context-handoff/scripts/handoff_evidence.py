@@ -147,22 +147,33 @@ class AntigravityTranscriptLedger:
         if not isinstance(step, dict):
             raise ValueError("Transcript step must be a JSON object")
 
-        if "step_index" in step:
-            step_index = _validate_non_negative_int(step["step_index"], "step_index")
-            if self.last_step_index is not None and step_index <= self.last_step_index:
-                raise ValueError(
-                    f"non-monotonic step index: {step_index} <= {self.last_step_index}"
-                )
-            self.last_step_index = step_index
-
         step_type = step.get("type")
         if step_type is not None and not isinstance(step_type, str):
             raise ValueError(f"Invalid step type: {step_type!r}")
         upper_type = step_type.strip().upper() if isinstance(step_type, str) else ""
+        explicit_compaction = is_explicit_compaction_step(step)
+
+        if "step_index" in step:
+            step_index = _validate_non_negative_int(step["step_index"], "step_index")
+            if self.last_step_index is not None:
+                if step_index < self.last_step_index:
+                    if upper_type != "USER_INPUT":
+                        raise ValueError(
+                            f"non-monotonic step index: {step_index} < {self.last_step_index}"
+                        )
+                    # Antigravity Revert/Rewind appends a new USER_INPUT at an earlier step_index.
+                    self.pending_explicit_compaction = False
+                elif step_index == self.last_step_index:
+                    if upper_type == "PLANNER_RESPONSE" or explicit_compaction:
+                        raise ValueError(
+                            f"duplicate token/compaction step index: {step_index}"
+                        )
+                    return
+            self.last_step_index = step_index
 
         self.steps_observed += 1
 
-        if is_explicit_compaction_step(step):
+        if explicit_compaction:
             self.compactions += 1
             self.pending_explicit_compaction = True
 
@@ -289,12 +300,25 @@ def snapshot(
                     f"Transcript line {lineno} must be a JSON object"
                 )
 
+            step_type = step.get("type")
+            if step_type is not None and not isinstance(step_type, str):
+                raise ValueError(f"Invalid step type: {step_type!r}")
+            upper_type = step_type.strip().upper() if isinstance(step_type, str) else ""
+
             if "step_index" in step:
                 idx = _validate_non_negative_int(step["step_index"], "step_index")
-                if tail_last_step_index is not None and idx <= tail_last_step_index:
-                    raise ValueError(
-                        f"non-monotonic step index: {idx} <= {tail_last_step_index}"
-                    )
+                if tail_last_step_index is not None:
+                    if idx < tail_last_step_index:
+                        if upper_type != "USER_INPUT":
+                            raise ValueError(
+                                f"non-monotonic step index: {idx} < {tail_last_step_index}"
+                            )
+                    elif idx == tail_last_step_index:
+                        if upper_type == "PLANNER_RESPONSE" or is_explicit_compaction_step(step):
+                            raise ValueError(
+                                f"duplicate token/compaction step index: {idx}"
+                            )
+                        continue
                 tail_last_step_index = idx
 
             ts_raw = (
