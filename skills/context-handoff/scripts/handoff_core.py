@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import tempfile
@@ -61,10 +62,16 @@ LIFECYCLE_STATES: tuple[str, ...] = (
 )
 
 _TOKEN_BUDGET_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)\s*([kKmM%]?)$")
-_FAILED_STEP_STATUSES = frozenset({"CANCELLED", "CANCELED", "FAILED", "ERROR"})
-_INCOMPLETE_COMPACTION_STATUSES = _FAILED_STEP_STATUSES | frozenset(
-    {"RUNNING", "PENDING", "IN_PROGRESS", "SKIPPED"}
+FAILED_STEP_STATUSES = frozenset({"CANCELLED", "CANCELED", "FAILED", "ERROR"})
+IN_PROGRESS_STEP_STATUSES = frozenset({"RUNNING", "PENDING", "IN_PROGRESS"})
+_FAILED_STEP_STATUSES = FAILED_STEP_STATUSES
+_INCOMPLETE_COMPACTION_STATUSES = FAILED_STEP_STATUSES | IN_PROGRESS_STEP_STATUSES | frozenset(
+    {"SKIPPED"}
 )
+ROUTING_MODEL_ALIASES = frozenset({"auto", "default"})
+_FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})")
+_FORBIDDEN_ID_CHARS = frozenset('/\\:*?"<>|`')
+_MAX_IDENTIFIER_LEN = 128
 _PROVIDER_PREFIXES: tuple[str, ...] = (
     "models/",
     "google/",
@@ -87,6 +94,31 @@ def _get_thread_lock(path: Path) -> threading.Lock:
         return lock
 
 
+def is_usable_model_name(model: Any) -> bool:
+    """Return True if model is a concrete model name rather than empty or a routing alias."""
+    if not isinstance(model, str):
+        return False
+    cleaned = model.strip()
+    return bool(cleaned) and cleaned.lower() not in ROUTING_MODEL_ALIASES
+
+
+def _infer_installed_plugin_dir_name() -> str:
+    """Infer installed plugin directory name when running inside a plugins/<dir>/ tree."""
+    try:
+        resolved = Path(__file__).resolve()
+        # Layout: <root>/plugins/<install_dir>/skills/context-handoff/scripts/handoff_core.py
+        if (
+            len(resolved.parents) >= 5
+            and resolved.parents[2].name == "skills"
+            and resolved.parents[4].name == "plugins"
+            and resolved.parents[3].name
+        ):
+            return resolved.parents[3].name
+    except OSError:
+        pass
+    return "context-handoff"
+
+
 def resolve_app_data_dir(override: str | Path | None = None) -> Path:
     """Resolve the Antigravity application data directory.
 
@@ -94,11 +126,11 @@ def resolve_app_data_dir(override: str | Path | None = None) -> Path:
     (when matching <app>/plugin_data/<name>) > ~/.gemini/antigravity.
     """
     if override is not None:
-        if isinstance(override, Path):
+        raw_override = str(override).strip()
+        if raw_override and raw_override != ".":
+            return Path(raw_override).expanduser()
+        if isinstance(override, Path) and override == Path("."):
             return override.expanduser()
-        cleaned_override = override.strip()
-        if cleaned_override:
-            return Path(cleaned_override).expanduser()
 
     env_dir = os.environ.get("ANTIGRAVITY_APP_DATA_DIR", "").strip()
     if env_dir:
@@ -118,19 +150,19 @@ def resolve_app_data_dir(override: str | Path | None = None) -> Path:
 
 
 def resolve_plugin_data_dir(override: str | Path | None = None) -> Path:
-    """Resolve plugin data dir: override > PLUGIN_DATA > <app_data_dir>/plugin_data/context-handoff."""
+    """Resolve plugin data dir: override > PLUGIN_DATA > <app_data_dir>/plugin_data/<plugin_dir>."""
     if override is not None:
-        if isinstance(override, Path):
+        raw_override = str(override).strip()
+        if raw_override and raw_override != ".":
+            return Path(raw_override).expanduser()
+        if isinstance(override, Path) and override == Path("."):
             return override.expanduser()
-        cleaned_override = override.strip()
-        if cleaned_override:
-            return Path(cleaned_override).expanduser()
 
     env_plugin_data = os.environ.get("PLUGIN_DATA", "").strip()
     if env_plugin_data:
         return Path(env_plugin_data).expanduser()
 
-    return resolve_app_data_dir() / "plugin_data" / "context-handoff"
+    return resolve_app_data_dir() / "plugin_data" / _infer_installed_plugin_dir_name()
 
 
 def sha256_text(value: str) -> str:
@@ -139,16 +171,21 @@ def sha256_text(value: str) -> str:
 
 
 def validate_identifier(value: str, kind: str) -> str:
-    """Validate a filesystem-safe identifier, rejecting empty strings and path separators."""
+    """Validate a filesystem- and prompt-safe identifier."""
     if not isinstance(value, str):
         raise ValueError(f"Invalid {kind} identifier: {value!r}")
     clean = value.strip()
     if (
         not clean
-        or "/" in clean
-        or "\\" in clean
-        or "\x00" in clean
+        or len(clean) > _MAX_IDENTIFIER_LEN
         or clean in {".", ".."}
+        or any(
+            ord(ch) < 32
+            or ord(ch) == 127
+            or ch.isspace()
+            or ch in _FORBIDDEN_ID_CHARS
+            for ch in clean
+        )
     ):
         raise ValueError(f"Invalid {kind} identifier: {value!r}")
     return clean
@@ -191,7 +228,7 @@ def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
     """Atomically write a JSON dictionary to path using a same-directory temp file."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    payload = json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
     fd, tmp_name = tempfile.mkstemp(
         prefix=f".{target.name}.",
         suffix=".tmp",
@@ -237,6 +274,8 @@ def locked_update_json(
         thread_lock.acquire()
 
     try:
+        inode_retries = 0
+        max_inode_retries = 200
         while True:
             lock_file = open(lock_path, "a+", encoding="utf-8")
             try:
@@ -263,19 +302,33 @@ def locked_update_json(
                         if fd_stat.st_ino != path_stat.st_ino or fd_stat.st_dev != path_stat.st_dev:
                             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
                             lock_file.close()
-                            if deadline is not None and time.monotonic() >= deadline:
+                            inode_retries += 1
+                            if (
+                                (deadline is not None and time.monotonic() >= deadline)
+                                or (deadline is None and inode_retries >= max_inode_retries)
+                            ):
                                 raise TimeoutError(
                                     f"Timed out acquiring stable lock inode for {lock_path}"
                                 )
+                            time.sleep(0.005)
                             continue
-                    except OSError:
+                    except FileNotFoundError:
                         fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
                         lock_file.close()
-                        if deadline is not None and time.monotonic() >= deadline:
+                        inode_retries += 1
+                        if (
+                            (deadline is not None and time.monotonic() >= deadline)
+                            or (deadline is None and inode_retries >= max_inode_retries)
+                        ):
                             raise TimeoutError(
                                 f"Timed out acquiring stable lock inode for {lock_path}"
                             )
+                        time.sleep(0.005)
                         continue
+                    except OSError:
+                        fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                        lock_file.close()
+                        raise
                 try:
                     current = read_json_safe(target, default={})
                     updated = updater(current)
@@ -291,6 +344,96 @@ def locked_update_json(
                     lock_file.close()
     finally:
         thread_lock.release()
+
+
+def safe_unlink_lock(lock_path: Path, *, unlink_target: Path | None = None) -> bool:
+    """Safely remove a lock file (and optionally its paired data file) only when uncontended.
+
+    Returns True if removal proceeded without lock contention.
+    """
+    if fcntl is None:
+        removed = False
+        try:
+            if unlink_target is not None:
+                unlink_target.unlink(missing_ok=True)
+                removed = True
+            lock_path.unlink(missing_ok=True)
+            return True if not unlink_target else removed
+        except OSError:
+            return False
+
+    try:
+        fd = os.open(str(lock_path), os.O_RDONLY)
+    except FileNotFoundError:
+        if unlink_target is not None:
+            try:
+                unlink_target.unlink(missing_ok=True)
+                return True
+            except OSError:
+                return False
+        return True
+    except OSError:
+        return False
+
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return False
+        try:
+            fd_stat = os.fstat(fd)
+            path_stat = os.stat(lock_path)
+            if fd_stat.st_ino != path_stat.st_ino or fd_stat.st_dev != path_stat.st_dev:
+                return False
+            if unlink_target is not None:
+                unlink_target.unlink(missing_ok=True)
+            lock_path.unlink(missing_ok=True)
+            return True
+        except OSError:
+            return False
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+    finally:
+        os.close(fd)
+
+
+def iter_unfenced_lines(text: str) -> tuple[list[tuple[int, str]], bool]:
+    """Return ((1-based lineno, line) for lines outside CommonMark code fences, has_unclosed_fence)."""
+    unfenced: list[tuple[int, str]] = []
+    fence_char: str | None = None
+    fence_len = 0
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        stripped = line.lstrip(" ")
+        leading_spaces = len(line) - len(stripped)
+        if fence_char is not None:
+            if leading_spaces <= 3:
+                rest = stripped.rstrip(" \t")
+                if rest and len(rest) >= fence_len and set(rest) == {fence_char}:
+                    fence_char = None
+                    fence_len = 0
+            continue
+        match = _FENCE_OPEN_RE.match(line)
+        if match:
+            marker = match.group(1)
+            # CommonMark: backtick info strings must not contain backticks.
+            info = line[match.end() :]
+            if marker[0] == "`" and "`" in info:
+                unfenced.append((lineno, line))
+                continue
+            fence_char = marker[0]
+            fence_len = len(marker)
+            continue
+        unfenced.append((lineno, line))
+    return unfenced, fence_char is not None
+
+
+def strip_fenced_blocks(text: str) -> str:
+    """Return text with CommonMark fenced code blocks removed."""
+    unfenced, _ = iter_unfenced_lines(text)
+    return "\n".join(line for _, line in unfenced)
 
 
 def write_verified_json(output_path: Path, data: dict[str, Any]) -> None:
@@ -574,7 +717,7 @@ def is_compaction_drop(
         type(prev_tokens) is int
         and type(cur_tokens) is int
         and prev_tokens >= COMPACTION_MIN_PREV_TOKENS
-        and cur_tokens >= 0
+        and cur_tokens > 0
         and cur_tokens <= int(prev_tokens * COMPACTION_DROP_RATIO)
     )
 
@@ -590,10 +733,13 @@ def is_burst_headroom_hit(
         type(used_tokens) is int
         and type(context_window) is int
         and type(recent_max_delta) is int
+        and isinstance(burst_l2_ratio, (int, float))
+        and not isinstance(burst_l2_ratio, bool)
+        and math.isfinite(float(burst_l2_ratio))
         and used_tokens >= 0
         and context_window > 0
         and recent_max_delta > 0
-        and (used_tokens + recent_max_delta) >= int(context_window * burst_l2_ratio)
+        and (used_tokens + recent_max_delta) >= int(round(context_window * float(burst_l2_ratio)))
     )
 
 
@@ -602,6 +748,8 @@ def _iter_embedded_json_objects(text: str) -> Iterator[dict[str, Any]]:
     decoder = json.JSONDecoder()
     pos = 0
     length = len(text)
+    failed_attempts = 0
+    max_failed_attempts = 512
     while pos < length:
         brace = text.find("{", pos)
         if brace == -1:
@@ -609,6 +757,9 @@ def _iter_embedded_json_objects(text: str) -> Iterator[dict[str, Any]]:
         try:
             obj, end = decoder.raw_decode(text, brace)
         except json.JSONDecodeError:
+            failed_attempts += 1
+            if failed_attempts >= max_failed_attempts:
+                break
             pos = brace + 1
             continue
         if isinstance(obj, dict):
@@ -643,13 +794,10 @@ def extract_json_objects(value: Any) -> Iterator[dict[str, Any]]:
 
 
 def extract_tool_json_objects(content: Any) -> list[dict[str, Any]]:
-    """Extract JSON dict objects from raw tool output, including after 'Command output:'."""
+    """Extract JSON dict objects from raw tool output."""
     if not isinstance(content, str) or not content.strip():
         return []
-    objs = list(extract_json_objects(content))
-    if not objs and "Command output:" in content:
-        objs = list(extract_json_objects(content.split("Command output:", 1)[1]))
-    return objs
+    return list(extract_json_objects(content))
 
 
 def load_transcript_full_contents(

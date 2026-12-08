@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import sys
+import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +16,9 @@ if str(_SCRIPT_DIR) not in sys.path:
 from handoff_core import (  # noqa: E402
     HANDSHAKE_STATUSES,
     LIFECYCLE_STATES,
+    format_utc_z,
     locked_update_json,
+    parse_iso_utc,
     utc_now_iso,
 )
 
@@ -101,6 +106,12 @@ def _ensure_v2_scaffold(
         "handshake": handshake,
         "closure": closure,
     }
+    if isinstance(current.get("parent_handoff_id"), str) and current["parent_handoff_id"].strip():
+        base["parent_handoff_id"] = current["parent_handoff_id"].strip()
+    if type(current.get("chain_hop")) is int and current["chain_hop"] >= 1:
+        base["chain_hop"] = current["chain_hop"]
+    if isinstance(current.get("dispatch_lease"), dict):
+        base["dispatch_lease"] = dict(current["dispatch_lease"])
     if "blockers" in current and isinstance(current["blockers"], list):
         base["blockers"] = list(current["blockers"])
     return base
@@ -118,14 +129,16 @@ def init_prepared_state(
     workspace: dict[str, Any],
     usage_snapshot: dict[str, Any] | None = None,
     created_at: str | None = None,
+    parent_handoff_id: str | None = None,
+    chain_hop: int | None = None,
 ) -> dict[str, Any]:
     """Initialize a new schema v2 PREPARED transaction state, refusing overwrite if it exists."""
     now_iso = created_at or utc_now_iso()
 
     def _init(current: dict[str, Any]) -> dict[str, Any]:
-        if current:
+        if current or state_path.exists():
             raise ValueError(f"Transaction already exists for {handoff_id!r}")
-        return {
+        state_obj: dict[str, Any] = {
             "schema_version": STATE_SCHEMA_VERSION,
             "handoff_id": handoff_id,
             "chain_id": chain_id,
@@ -143,8 +156,81 @@ def init_prepared_state(
             "handshake": _default_handshake(),
             "closure": _default_closure(),
         }
+        if isinstance(parent_handoff_id, str) and parent_handoff_id.strip():
+            state_obj["parent_handoff_id"] = parent_handoff_id.strip()
+        if type(chain_hop) is int and chain_hop >= 1:
+            state_obj["chain_hop"] = chain_hop
+        return state_obj
 
     return locked_update_json(state_path, _init)
+
+
+def _is_active_lease(lease: Any, now_dt: datetime) -> bool:
+    if not isinstance(lease, dict):
+        return False
+    exp_raw = lease.get("expires_at")
+    if not isinstance(exp_raw, str) or not exp_raw.strip():
+        return False
+    try:
+        return parse_iso_utc(exp_raw) > now_dt
+    except ValueError:
+        return False
+
+
+def acquire_dispatch_lease(
+    state_path: Path,
+    *,
+    handoff_id: str,
+    lease_sec: float = 60.0,
+) -> dict[str, Any]:
+    """Atomically reserve destination allocation so concurrent dispatches cannot double-create."""
+    now_dt = datetime.now(timezone.utc)
+    now_iso = format_utc_z(now_dt)
+    exp_iso = format_utc_z(now_dt + timedelta(seconds=max(5.0, float(lease_sec))))
+    owner_pid = os.getpid()
+
+    def _acquire(current: dict[str, Any]) -> dict[str, Any]:
+        allowed, deny_reason = can_allocate_destination(current)
+        if not allowed:
+            raise ValueError(deny_reason or f"Cannot dispatch handoff_id={handoff_id!r}")
+        existing_lease = current.get("dispatch_lease")
+        if _is_active_lease(existing_lease, now_dt):
+            raise ValueError(
+                f"Concurrent dispatch already in progress for handoff_id={handoff_id!r} "
+                f"(pid={existing_lease.get('pid')}, expires_at={existing_lease.get('expires_at')})"
+            )
+        updated = _ensure_v2_scaffold(current, now_iso)
+        if not updated.get("handoff_id"):
+            updated["handoff_id"] = handoff_id
+        updated["dispatch_lease"] = {
+            "pid": owner_pid,
+            "acquired_at": now_iso,
+            "expires_at": exp_iso,
+        }
+        updated["updated_at"] = now_iso
+        return updated
+
+    return locked_update_json(state_path, _acquire)
+
+
+def release_dispatch_lease(state_path: Path) -> None:
+    """Clear an active dispatch lease after CreateConversation fails without allocating."""
+    if not state_path.exists():
+        return
+    now_iso = utc_now_iso()
+
+    def _release(current: dict[str, Any]) -> dict[str, Any]:
+        if not current or "dispatch_lease" not in current:
+            return current
+        updated = dict(current)
+        updated.pop("dispatch_lease", None)
+        updated["updated_at"] = now_iso
+        return updated
+
+    try:
+        locked_update_json(state_path, _release)
+    except OSError:
+        pass
 
 
 def record_blocked(
@@ -159,9 +245,13 @@ def record_blocked(
     now_iso = utc_now_iso()
 
     def _updater(current: dict[str, Any]) -> dict[str, Any]:
-        if current.get("lifecycle_state") == "ARCHIVED":
-            raise ValueError("Cannot transition ARCHIVED handoff transaction to BLOCKED")
+        cur_state = current.get("lifecycle_state")
+        if cur_state in {"VERIFIED", "ARCHIVED"}:
+            raise ValueError(
+                f"Cannot transition {cur_state} handoff transaction to BLOCKED"
+            )
         updated = _ensure_v2_scaffold(current, now_iso)
+        updated.pop("dispatch_lease", None)
         if extra_top:
             for key, value in extra_top.items():
                 if key in {"destination", "handshake", "closure"} and isinstance(value, dict):
@@ -256,6 +346,7 @@ def record_dispatched(
         updated["lifecycle_state"] = "DISPATCHED"
         updated["block_reason"] = None
         updated.pop("blockers", None)
+        updated.pop("dispatch_lease", None)
         updated["destination"] = {
             "id": destination_id,
             "title": title,
@@ -294,7 +385,7 @@ def record_visibility(
                 updated.get("lifecycle_state") in {"PREPARED", "DISPATCHED"}
                 or (
                     updated.get("lifecycle_state") == "BLOCKED"
-                    and updated.get("block_reason") == "visibility"
+                    and updated.get("block_reason") in {"visibility", "permissions"}
                 )
             )
             if can_promote_visible and updated["handshake"].get("status") is None:
@@ -302,12 +393,20 @@ def record_visibility(
                 updated["block_reason"] = None
                 updated.pop("blockers", None)
         else:
-            if updated.get("lifecycle_state") in {"VERIFIED", "ARCHIVED"}:
+            cur_lc = updated.get("lifecycle_state")
+            if cur_lc == "ARCHIVED":
                 raise ValueError(
-                    f"Cannot downgrade lifecycle_state={updated.get('lifecycle_state')!r} on failed visibility check"
+                    "Cannot downgrade lifecycle_state='ARCHIVED' on failed visibility check"
                 )
-            updated["lifecycle_state"] = "BLOCKED"
-            updated["block_reason"] = "visibility"
+            if cur_lc == "VERIFIED":
+                # Keep VERIFIED intact while recording visibility_blockers for Gate 2 visibility.
+                pass
+            elif cur_lc == "BLOCKED" and updated.get("block_reason") in {"regression", "permissions"}:
+                # Preserve existing higher-priority block_reason while updating visibility_blockers.
+                pass
+            else:
+                updated["lifecycle_state"] = "BLOCKED"
+                updated["block_reason"] = "visibility"
         updated["updated_at"] = now_iso
         return updated
 
@@ -343,9 +442,9 @@ def record_handshake(
         existing_source = updated["handshake"].get("source")
         if source == "persisted_state" and existing_status in HANDSHAKE_STATUSES:
             return current if current else updated
-        # Deterministic confirm tool output must never be downgraded or overwritten by planner prose.
+        # Deterministic direct confirm output must never be downgraded or wiped by prose/transcript scans.
         if (
-            source == "planner_response"
+            source in {"planner_response", "transcript_confirm"}
             and existing_source == "confirm"
             and existing_status in HANDSHAKE_STATUSES
         ):
@@ -407,11 +506,7 @@ def evaluate_closure_gates(
 
     hs_status = handshake.get("status")
     perms_ok = handshake.get("permissions_verified") is True
-    lifecycle_ok = lifecycle in {"VERIFIED", "ARCHIVED"} or (
-        lifecycle == "BLOCKED"
-        and block_reason == "archive_failed"
-        and hs_status == "verified"
-    )
+    lifecycle_ok = lifecycle in {"VERIFIED", "ARCHIVED"}
     handshake_ok = bool(lifecycle_ok and hs_status == "verified" and perms_ok)
 
     # Gate 1: Verified handshake + permissions
@@ -424,7 +519,7 @@ def evaluate_closure_gates(
     if not perms_ok:
         pre_blockers.append("required destination permissions are unverified")
 
-    # Gate 2: Destination ID, visibility, and source ID
+    # Gate 2: Destination ID, visibility, and source ID (never self-archive)
     dest_id = str(destination.get("id") or "").strip()
     source_id = str(state.get("source_id") or "").strip()
     if not dest_id:
@@ -433,6 +528,8 @@ def evaluate_closure_gates(
         pre_blockers.append("destination visibility is unverified")
     if not source_id:
         pre_blockers.append("source conversation identifier is required")
+    if dest_id and source_id and dest_id == source_id:
+        pre_blockers.append("destination_id must differ from source_id (refusing self-archival)")
 
     # Gate 3: Backup packet exists and is readable
     backup_raw = state.get("backup_packet_path")
@@ -465,16 +562,41 @@ def record_archived(
     state_path: Path,
     *,
     already_archived: bool = False,
+    enforce_gates: bool = False,
 ) -> dict[str, Any]:
     """Atomically transition a handoff transaction to ARCHIVED after read-back confirmation."""
+    del already_archived  # kept for call-site compatibility
     now_iso = utc_now_iso()
 
     def _updater(current: dict[str, Any]) -> dict[str, Any]:
+        cur_lc = current.get("lifecycle_state")
+        if cur_lc == "BLOCKED":
+            raise ValueError(
+                f"Cannot archive BLOCKED handoff transaction (block_reason={current.get('block_reason')!r})"
+            )
         updated = _ensure_v2_scaffold(current, now_iso)
+        if enforce_gates:
+            hs = updated["handshake"]
+            dest = updated["destination"]
+            src_id = str(updated.get("source_id") or "").strip()
+            dst_id = str(dest.get("id") or "").strip()
+            if (
+                cur_lc not in {"VERIFIED", "ARCHIVED"}
+                or hs.get("status") != "verified"
+                or hs.get("permissions_verified") is not True
+                or dest.get("visibility_verified") is not True
+                or not src_id
+                or not dst_id
+                or src_id == dst_id
+            ):
+                raise ValueError(
+                    "Refusing to record ARCHIVED: transaction no longer satisfies archival gates"
+                )
         existing_archived_at = updated["closure"].get("archived_at")
         updated["lifecycle_state"] = "ARCHIVED"
         updated["block_reason"] = None
         updated.pop("blockers", None)
+        updated.pop("dispatch_lease", None)
         updated["closure"] = {
             "archived_confirmed": True,
             "archived_at": existing_archived_at if existing_archived_at else now_iso,
@@ -494,12 +616,7 @@ def record_archive_blocked(
     blockers: list[str],
     error: str | None = None,
 ) -> dict[str, Any]:
-    """Atomically record a blocked or failed source-archival attempt.
-
-    When handshake_ok is True, lifecycle_state stays 'VERIFIED' so retries work cleanly
-    and close-source can accurately emit HANDOFF_VERIFIED_WITH_SOURCE_STILL_ACTIVE.
-    When handshake_ok is False, lifecycle_state is left untouched.
-    """
+    """Atomically record a blocked or failed source-archival attempt without washing away regressions."""
     now_iso = utc_now_iso()
 
     def _updater(current: dict[str, Any]) -> dict[str, Any]:
@@ -516,7 +633,13 @@ def record_archive_blocked(
             "blockers": [str(b) for b in blockers],
             "error": error,
         }
-        if handshake_ok:
+        hs = updated["handshake"]
+        locked_hs_ok = (
+            updated.get("lifecycle_state") == "VERIFIED"
+            and hs.get("status") == "verified"
+            and hs.get("permissions_verified") is True
+        )
+        if handshake_ok and locked_hs_ok:
             updated["lifecycle_state"] = "VERIFIED"
             updated["block_reason"] = None
         updated["updated_at"] = now_iso

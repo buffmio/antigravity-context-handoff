@@ -1,5 +1,5 @@
 # Context Quality Guard
 
-Work normally and stay silent about context management during routine turns.
-When a context-handoff hook alert fires, or you observe context degradation (repeating failed attempts, forgetting constraints, conflating `VERIFIED`/`UNVERIFIED` facts, or re-reading inspected files) or finish a noisy exploration phase, use the `context-handoff` skill to run `handoff_cli.py assess --from-state --conversation-id <id> --degradation-signals <n>` and add one brief line offering a clean handoff.
+Stay silent on context management during routine turns and inside subagent sessions.
+When a context-handoff hook fires, follow its ACTION guidance (stay silent on a clean quality check); otherwise, only on genuine degradation (repeating failures, forgetting constraints, conflating `VERIFIED`/`UNVERIFIED`, or re-reading files) or after noisy exploration, load `context-handoff`, run `handoff_cli.py assess --from-state --conversation-id <id> --degradation-signals <n>`, and briefly offer a handoff.
 Never run `assess` on routine turns.

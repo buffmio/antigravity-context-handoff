@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import http.client
+import ipaddress
 import json
 import math
 import os
@@ -27,22 +29,38 @@ from handoff_core import (  # noqa: E402
     load_transcript_full_contents,
     read_json_safe,
     resolve_app_data_dir,
+    strip_fenced_blocks,
     validate_identifier,
 )
 from handoff_state import extract_persisted_handshake  # noqa: E402
 
 MAX_WAIT_SECONDS = 60.0
 _LOCAL_CHECK_SLICE_SECONDS = 0.05
+_IDLE_FLUSH_GRACE_SECONDS = 0.35
 
+_ALLOWED_METHODS = frozenset(
+    {
+        "CreateConversation",
+        "ListConversations",
+        "GetConversation",
+        "UpdateConversation",
+    }
+)
 _MARKER_TO_STATUS: dict[str, str] = {
     marker: status for status, marker in HANDSHAKE_STATUS_TO_MARKER.items()
 }
+# Disallow 4+ leading spaces (CommonMark indented code blocks).
 _MARKER_LINE_RE = re.compile(
-    r"^\s*(HANDOFF VERIFIED|HANDOFF REGRESSION|HANDOFF NEEDS COMPATIBLE PERMISSIONS)\s*$"
+    r"^[ ]{0,3}(HANDOFF VERIFIED|HANDOFF REGRESSION|HANDOFF NEEDS COMPATIBLE PERMISSIONS)[ \t]*$"
 )
-_CONFIRM_CMD_RE = re.compile(r"(?i)handoff_cli\.py\b[^\n]*\bconfirm\b")
-_FENCE_OPEN_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
-_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_REAL_CONFIRM_CMD_RE = re.compile(
+    r"""(?i)(?:^|[;&|]\s*)(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*"""
+    r"""(?:[^\s"'`]*python[0-9.]*\s+(?:-[A-Za-z0-9]+\s+)*)?"""
+    r"""["']?(?:[^\s"'`]*[/\\])?handoff_cli\.py["']?\s+"""
+    r"""(?:--[a-z-]+\s+\S+\s+)*confirm(?:\s|$)"""
+)
+_HELP_FLAG_RE = re.compile(r"(?:^|\s)(?:-h|--help)(?:\s|$)")
+_FAILED_EXIT_RE = re.compile(r"Command exited with code [1-9]\d*")
 _MAX_HTTP_RESPONSE_BYTES = 16 * 1024 * 1024
 
 
@@ -52,28 +70,24 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 def _strip_fenced_blocks(text: str) -> str:
-    kept: list[str] = []
-    fence_char: str | None = None
-    fence_len = 0
-    for line in text.splitlines():
-        if fence_char is not None:
-            stripped_l = line.lstrip()
-            if (
-                stripped_l.startswith(fence_char * fence_len)
-                and not stripped_l.rstrip()[fence_len:].strip(fence_char)
-            ):
-                fence_char = None
-                fence_len = 0
-            continue
-        fence_match = _FENCE_OPEN_RE.match(line)
-        if fence_match:
-            marker, info = fence_match.group(1), fence_match.group(2)
-            if not (marker[0] == "`" and "`" in info):
-                fence_char = marker[0]
-                fence_len = len(marker)
-                continue
-        kept.append(line)
-    return "\n".join(kept)
+    return strip_fenced_blocks(text)
+
+
+def _is_loopback_host(host: str) -> bool:
+    cleaned = host.strip().lower().rstrip(".")
+    if not cleaned:
+        return False
+    if cleaned == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(cleaned)
+        if ip.is_loopback:
+            return True
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            return ip.ipv4_mapped.is_loopback
+        return False
+    except ValueError:
+        return False
 
 
 def _validate_finite_float(value: float, name: str, *, allow_zero: bool = True) -> float:
@@ -92,7 +106,7 @@ class ConversationServiceError(RuntimeError):
 
 
 class PermissionDeniedError(ConversationServiceError):
-    """Raised when ConversationService denies access (HTTP 403 / permission_denied)."""
+    """Raised when ConversationService denies access (HTTP 401/403 / permission_denied)."""
 
 
 def _is_permission_denied_text(text: str) -> bool:
@@ -132,12 +146,25 @@ class ConversationClient:
         self.base_url = _normalize_base_url(self.address)
         self.csrf_token = raw_csrf.strip()
         self.timeout = _validate_finite_float(timeout, "timeout", allow_zero=False)
+        self.last_list_truncated: bool = False
 
     def _call(self, method: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if method not in _ALLOWED_METHODS:
+            raise ConversationServiceError(
+                f"Disallowed ConversationService method: {method!r}"
+            )
         if not self.base_url:
             raise ConversationServiceError("ANTIGRAVITY_LS_ADDRESS is not configured")
 
         url = f"{self.base_url}/product.v1.ConversationService/{method}"
+        parsed_url = urllib.parse.urlparse(url)
+        host = parsed_url.hostname or ""
+        is_loopback = _is_loopback_host(host)
+        if self.csrf_token and not is_loopback and parsed_url.scheme != "https":
+            raise ConversationServiceError(
+                f"Refusing to send CSRF token over plaintext HTTP to non-loopback host {host!r}"
+            )
+
         body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers = {
             "Content-Type": "application/json",
@@ -146,17 +173,20 @@ class ConversationClient:
         }
         req = urllib.request.Request(url, data=body_bytes, headers=headers, method="POST")
 
-        parsed_url = urllib.parse.urlparse(url)
-        host = (parsed_url.hostname or "").lower()
         handlers: list[Any] = [_NoRedirectHandler()]
-        if host in _LOOPBACK_HOSTS:
+        if is_loopback:
             # Never forward loopback LS requests or x-antigravity-csrf-token to external proxies.
             handlers.insert(0, urllib.request.ProxyHandler({}))
         opener = urllib.request.build_opener(*handlers)
 
         try:
             with opener.open(req, timeout=self.timeout) as resp:
-                raw_resp = resp.read(_MAX_HTTP_RESPONSE_BYTES).decode("utf-8", errors="replace")
+                raw_bytes = resp.read(_MAX_HTTP_RESPONSE_BYTES + 1)
+                if len(raw_bytes) > _MAX_HTTP_RESPONSE_BYTES:
+                    raise ConversationServiceError(
+                        f"{method} response exceeded {_MAX_HTTP_RESPONSE_BYTES} byte limit"
+                    )
+                raw_resp = raw_bytes.decode("utf-8", errors="replace")
         except urllib.error.HTTPError as exc:
             detail = ""
             try:
@@ -165,7 +195,7 @@ class ConversationClient:
                 detail = str(exc)
             finally:
                 exc.close()
-            if exc.code == 403 or _is_permission_denied_text(detail):
+            if exc.code in {401, 403} or _is_permission_denied_text(detail):
                 raise PermissionDeniedError(
                     f"{method} permission denied (HTTP {exc.code}): {detail}"
                 ) from exc
@@ -177,8 +207,8 @@ class ConversationClient:
             if _is_permission_denied_text(reason):
                 raise PermissionDeniedError(f"{method} permission denied: {reason}") from exc
             raise ConversationServiceError(f"{method} connection error: {reason}") from exc
-        except (OSError, TimeoutError) as exc:
-            raise ConversationServiceError(f"{method} I/O error: {exc}") from exc
+        except (OSError, TimeoutError, http.client.HTTPException, ValueError) as exc:
+            raise ConversationServiceError(f"{method} transport error: {exc}") from exc
 
         try:
             parsed = json.loads(raw_resp) if raw_resp.strip() else {}
@@ -194,7 +224,7 @@ class ConversationClient:
 
         code = str(parsed.get("code", "")).strip().lower()
         msg = str(parsed.get("message", ""))
-        if code == "permission_denied" or _is_permission_denied_text(msg):
+        if code in {"permission_denied", "unauthenticated"} or _is_permission_denied_text(msg):
             raise PermissionDeniedError(f"{method} permission denied: {msg or code}")
         if code and code != "ok":
             raise ConversationServiceError(f"{method} returned error code {code!r}: {msg}")
@@ -230,20 +260,21 @@ class ConversationClient:
             raise ConversationServiceError("CreateConversation returned invalid conversation")
         return conv
 
-    def list_conversations(
+    def _list_conversations_paged(
         self,
         *,
         project_id: str | None = None,
         include_archived: bool = False,
         page_size: int = 50,
         max_pages: int = 10,
-    ) -> list[dict[str, Any]]:
-        """List conversations across up to max_pages pages."""
+    ) -> tuple[list[dict[str, Any]], bool]:
         results: list[dict[str, Any]] = []
         page_token: str | None = None
         seen_tokens: set[str] = set()
+        truncated = False
+        pages = max(1, int(max_pages))
 
-        for _ in range(max(1, int(max_pages))):
+        for page_idx in range(pages):
             payload: dict[str, Any] = {
                 "pageSize": int(page_size),
                 "includeArchived": bool(include_archived),
@@ -265,8 +296,29 @@ class ConversationClient:
             next_token = resp.get("nextPageToken")
             if not isinstance(next_token, str) or not next_token or next_token in seen_tokens:
                 break
+            if page_idx == pages - 1:
+                truncated = True
+                break
             page_token = next_token
 
+        return results, truncated
+
+    def list_conversations(
+        self,
+        *,
+        project_id: str | None = None,
+        include_archived: bool = False,
+        page_size: int = 50,
+        max_pages: int = 10,
+    ) -> list[dict[str, Any]]:
+        """List conversations across up to max_pages pages."""
+        results, truncated = self._list_conversations_paged(
+            project_id=project_id,
+            include_archived=include_archived,
+            page_size=page_size,
+            max_pages=max_pages,
+        )
+        self.last_list_truncated = truncated
         return results
 
     def get_conversation(self, conversation_id: str) -> dict[str, Any]:
@@ -278,14 +330,25 @@ class ConversationClient:
             raise ConversationServiceError("GetConversation returned invalid conversation")
         return conv
 
-    def archive_conversation(self, conversation_id: str) -> dict[str, Any]:
+    def archive_conversation(
+        self,
+        conversation_id: str,
+        *,
+        preserve_annotations: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         """Archive a conversation via UpdateConversation without deleting it."""
         clean_id = validate_identifier(conversation_id, "conversation_id")
+        annotations: dict[str, Any] = {}
+        if isinstance(preserve_annotations, dict):
+            for key in ("title", "pinned"):
+                if key in preserve_annotations:
+                    annotations[key] = preserve_annotations[key]
+        annotations["archived"] = True
         resp = self._call(
             "UpdateConversation",
             {
                 "conversationId": clean_id,
-                "annotations": {"archived": True},
+                "annotations": annotations,
             },
         )
         conv = resp.get("conversation", resp)
@@ -312,37 +375,76 @@ def verify_destination_visibility(
 ) -> dict[str, Any]:
     """Verify destination is listed, unpinned, unarchived, accurately titled, and reachable."""
     dest_id = validate_identifier(destination_id, "conversation_id")
-    blockers: list[str] = []
+    wait_budget = min(
+        _validate_finite_float(wait_transcript_sec, "wait_transcript_sec", allow_zero=True),
+        MAX_WAIT_SECONDS,
+    )
+    deadline = time.monotonic() + wait_budget
+    max_attempts = 3 if wait_budget >= 0.3 else 1
 
     listed_found = False
-    try:
-        listed_items = client.list_conversations(
-            project_id=expected_project_id,
-            include_archived=False,
-        )
-    except PermissionDeniedError:
-        raise
-    except ConversationServiceError as exc:
-        blockers.append(f"visibility_rpc_error: list_conversations_failed: {exc}")
-    else:
-        for item in listed_items:
-            if item.get("id") == dest_id:
-                listed_found = True
+    list_truncated = False
+    list_err: str | None = None
+    for attempt in range(max_attempts):
+        list_err = None
+        try:
+            listed_items = client.list_conversations(
+                project_id=expected_project_id,
+                include_archived=False,
+            )
+            list_truncated = bool(getattr(client, "last_list_truncated", False))
+        except PermissionDeniedError:
+            raise
+        except ConversationServiceError as exc:
+            list_err = f"visibility_rpc_error: list_conversations_failed: {exc}"
+            break
+        else:
+            listed_found = any(item.get("id") == dest_id for item in listed_items)
+            if listed_found:
                 break
-        if not listed_found:
+        if attempt + 1 < max_attempts:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            time.sleep(min(0.15 * (attempt + 1), rem))
+
+    blockers: list[str] = []
+    if list_err is not None:
+        blockers.append(list_err)
+    elif not listed_found:
+        if list_truncated:
+            blockers.append(
+                "destination_not_in_list: ListConversations pagination truncated before destination was found"
+            )
+        else:
             blockers.append("destination_not_in_list: not found in ListConversations")
 
     actual_title: Any = None
     pinned = False
     archived = False
     actual_project_id: Any = None
+    conv: dict[str, Any] | None = None
+    get_err: str | None = None
 
-    try:
-        conv = client.get_conversation(dest_id)
-    except PermissionDeniedError:
-        raise
-    except ConversationServiceError as exc:
-        blockers.append(f"get_conversation_failed: {exc}")
+    for attempt in range(max_attempts):
+        get_err = None
+        try:
+            conv = client.get_conversation(dest_id)
+            break
+        except PermissionDeniedError:
+            raise
+        except ConversationServiceError as exc:
+            get_err = f"get_conversation_failed: {exc}"
+            if "not_found" not in get_err.lower() and "http 404" not in get_err.lower():
+                break
+        if attempt + 1 < max_attempts:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            time.sleep(min(0.15 * (attempt + 1), rem))
+
+    if conv is None:
+        blockers.append(get_err or "get_conversation_failed: empty response")
     else:
         annotations = conv.get("annotations")
         if not isinstance(annotations, dict):
@@ -378,11 +480,6 @@ def verify_destination_visibility(
             )
 
     transcript_path = conversation_transcript_path(app_data_dir, dest_id)
-    wait_budget = min(
-        _validate_finite_float(wait_transcript_sec, "wait_transcript_sec", allow_zero=True),
-        MAX_WAIT_SECONDS,
-    )
-    deadline = time.monotonic() + wait_budget
     transcript_exists = transcript_path.is_file()
     while not transcript_exists and time.monotonic() < deadline:
         remaining = deadline - time.monotonic()
@@ -431,43 +528,37 @@ def _resolve_step_content(
 
 
 def _iter_transcript_steps(transcript_path: Path) -> list[dict[str, Any]]:
-    """Read valid JSON object steps from transcript_path, skipping incomplete trailing lines."""
+    """Stream valid JSON object steps from transcript_path, skipping incomplete trailing lines."""
     if not transcript_path.is_file():
         return []
+    steps: list[dict[str, Any]] = []
     try:
-        raw_lines = transcript_path.read_text(encoding="utf-8", errors="replace").split("\n")
+        with open(transcript_path, "r", encoding="utf-8", errors="replace") as handle:
+            for raw_line in handle:
+                stripped = raw_line.strip()
+                if not stripped:
+                    continue
+                try:
+                    obj = json.loads(stripped)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(obj, dict):
+                    steps.append(obj)
     except OSError:
         return []
-    last_non_empty = -1
-    for idx, line in enumerate(raw_lines):
-        if line.strip():
-            last_non_empty = idx
-
-    steps: list[dict[str, Any]] = []
-    for idx, line in enumerate(raw_lines):
-        stripped = line.strip()
-        if not stripped:
-            continue
-        try:
-            obj = json.loads(stripped)
-        except json.JSONDecodeError:
-            if idx == last_non_empty:
-                break
-            continue
-        if isinstance(obj, dict):
-            steps.append(obj)
     return steps
 
 
-def _has_confirm_tool_call(calls: list[dict[str, Any]]) -> bool:
-    for call in calls:
-        if call.get("name") != "run_command":
-            continue
-        args = call.get("args")
-        cmd_line = args.get("CommandLine") if isinstance(args, dict) else None
-        if isinstance(cmd_line, str) and _CONFIRM_CMD_RE.search(cmd_line):
-            return True
-    return False
+def _is_real_confirm_call(call: dict[str, Any]) -> bool:
+    if call.get("name") != "run_command":
+        return False
+    args = call.get("args")
+    cmd_line = args.get("CommandLine") if isinstance(args, dict) else None
+    if not isinstance(cmd_line, str) or not cmd_line.strip():
+        return False
+    if _HELP_FLAG_RE.search(cmd_line):
+        return False
+    return bool(_REAL_CONFIRM_CMD_RE.search(cmd_line))
 
 
 def scan_destination_handshake(
@@ -475,7 +566,7 @@ def scan_destination_handshake(
     *,
     expected_handoff_id: str | None = None,
 ) -> dict[str, Any] | None:
-    """Scan PLANNER_RESPONSE markers and confirm tool JSON outputs, ignoring user/system steps."""
+    """Scan PLANNER_RESPONSE markers and strictly paired confirm tool JSON outputs."""
     target = Path(transcript_path)
     steps = _iter_transcript_steps(target)
     if not steps:
@@ -488,7 +579,7 @@ def scan_destination_handshake(
         and isinstance(s.get("truncated_fields"), list)
         and "content" in s["truncated_fields"]
     }
-    confirm_pending_in_turn = False
+    confirm_slots: list[bool] = []
     full_contents: dict[int, str] | None = None
     detected: dict[str, Any] | None = None
     last_confirm: dict[str, Any] | None = None
@@ -499,7 +590,7 @@ def scan_destination_handshake(
 
         if upper_type in {"USER_INPUT", "SYSTEM_MESSAGE"}:
             if upper_type == "USER_INPUT":
-                confirm_pending_in_turn = False
+                confirm_slots.clear()
             continue
 
         if upper_type == "PLANNER_RESPONSE":
@@ -509,11 +600,10 @@ def scan_destination_handshake(
                 if isinstance(raw_calls, list)
                 else []
             )
-            if _has_confirm_tool_call(calls):
-                confirm_pending_in_turn = True
-            # Skip premature text-marker scanning when the same planner step is still invoking tools.
             if calls:
+                confirm_slots = [_is_real_confirm_call(c) for c in calls]
                 continue
+            confirm_slots.clear()
             content, full_contents = _resolve_step_content(
                 step, target, full_contents, needed_full_indices
             )
@@ -529,26 +619,48 @@ def scan_destination_handshake(
                             and marker_status != last_confirm["status"]
                         ):
                             continue
-                        preserve_perms = bool(
-                            detected is not None
-                            and marker_status == "verified"
-                            and detected.get("status") == "verified"
-                            and detected.get("permissions_verified") is True
-                        )
-                        detected = {
-                            "status": marker_status,
-                            "marker": marker,
-                            "source": "planner_response",
-                            "permissions_verified": preserve_perms,
-                            "step_index": step.get("step_index"),
-                        }
+                        if (
+                            last_confirm is not None
+                            and marker_status == last_confirm["status"]
+                        ):
+                            detected = {
+                                "status": marker_status,
+                                "marker": marker,
+                                "source": "planner_response",
+                                "permissions_verified": bool(
+                                    last_confirm.get("permissions_verified", False)
+                                    and marker_status == "verified"
+                                ),
+                                "mismatches": last_confirm.get("mismatches"),
+                                "reason": last_confirm.get("reason"),
+                                "step_index": step.get("step_index"),
+                            }
+                        else:
+                            detected = {
+                                "status": marker_status,
+                                "marker": marker,
+                                "source": "planner_response",
+                                "permissions_verified": False,
+                                "step_index": step.get("step_index"),
+                            }
             continue
 
-        if upper_type == "GENERIC" and confirm_pending_in_turn:
+        if upper_type == "GENERIC":
+            is_confirm_slot = confirm_slots.pop(0) if confirm_slots else False
+            if not is_confirm_slot:
+                continue
             content, full_contents = _resolve_step_content(
                 step, target, full_contents, needed_full_indices
             )
-            for obj in extract_tool_json_objects(content):
+            if not isinstance(content, str) or not content.strip():
+                continue
+            cmd_failed = bool(_FAILED_EXIT_RE.search(content[:400]))
+            payload_text = (
+                content.split("Command output:", 1)[1]
+                if "Command output:" in content
+                else content
+            )
+            for obj in extract_tool_json_objects(payload_text):
                 if obj.get("command") != "confirm":
                     continue
                 if expected_handoff_id is not None:
@@ -557,12 +669,26 @@ def scan_destination_handshake(
                         continue
                 status = obj.get("status")
                 if isinstance(status, str) and status in HANDSHAKE_STATUSES:
+                    if status == "verified" and cmd_failed:
+                        continue
                     perms_ok = bool(obj.get("permissions_verified", False)) and status == "verified"
+                    raw_mm = obj.get("mismatches")
+                    mismatches = (
+                        [str(m) for m in raw_mm] if isinstance(raw_mm, list) else None
+                    )
+                    raw_reason = obj.get("reason")
+                    reason = (
+                        raw_reason.strip()
+                        if isinstance(raw_reason, str) and raw_reason.strip()
+                        else None
+                    )
                     entry = {
                         "status": status,
                         "marker": HANDSHAKE_STATUS_TO_MARKER[status],
                         "source": "confirm",
                         "permissions_verified": perms_ok,
+                        "mismatches": mismatches,
+                        "reason": reason,
                         "step_index": step.get("step_index"),
                     }
                     detected = entry
@@ -579,17 +705,20 @@ def _transcript_has_planner_response(transcript_path: Path) -> bool:
     return False
 
 
-def _transcript_signature(transcript_path: Path) -> tuple[int, int, int, int] | None:
+def _file_sig(path: Path) -> tuple[int, int] | None:
     try:
-        st = transcript_path.stat()
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size)
     except OSError:
         return None
-    full_path = transcript_path.parent / "transcript_full.jsonl"
-    try:
-        fst = full_path.stat()
-        return (st.st_mtime_ns, st.st_size, fst.st_mtime_ns, fst.st_size)
-    except OSError:
-        return (st.st_mtime_ns, st.st_size, 0, 0)
+
+
+def _transcript_signature(transcript_path: Path) -> tuple[int, int, int, int] | None:
+    tx_sig = _file_sig(transcript_path)
+    if tx_sig is None:
+        return None
+    full_sig = _file_sig(transcript_path.parent / "transcript_full.jsonl") or (0, 0)
+    return (tx_sig[0], tx_sig[1], full_sig[0], full_sig[1])
 
 
 def await_handshake(
@@ -619,16 +748,23 @@ def await_handshake(
     start = time.monotonic()
     deadline = start + bounded_timeout
     last_rpc_check = -float("inf")
+    last_state_sig: tuple[int, int] | None = None
+    cached_persisted: dict[str, Any] | None = None
     last_transcript_sig: tuple[int, int, int, int] | None = None
     cached_scan: dict[str, Any] | None = None
     saw_running = False
+    last_rpc_error: str | None = None
 
     def _make_result(
         status: str,
         source: str,
         permissions_verified: bool,
+        *,
+        mismatches: list[str] | None = None,
+        reason: str | None = None,
+        rpc_error: str | None = None,
     ) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "handoff_id": handoff_id,
             "destination_id": dest_id,
             "status": status,
@@ -636,17 +772,27 @@ def await_handshake(
             "permissions_verified": bool(permissions_verified),
             "elapsed_sec": round(time.monotonic() - start, 3),
         }
+        if mismatches is not None:
+            out["mismatches"] = mismatches
+        if reason is not None:
+            out["reason"] = reason
+        if rpc_error is not None:
+            out["last_rpc_error"] = rpc_error
+        return out
 
-    def _check_local_handshake() -> tuple[str, str, bool] | None:
-        nonlocal last_transcript_sig, cached_scan
-        state = read_json_safe(state_path, default={})
-        persisted = extract_persisted_handshake(state)
-        if persisted is not None:
-            return (
-                str(persisted["status"]),
-                str(persisted["source"]),
-                bool(persisted.get("permissions_verified", False)),
-            )
+    def _check_local_handshake() -> dict[str, Any] | None:
+        nonlocal last_state_sig, cached_persisted, last_transcript_sig, cached_scan
+        s_sig = _file_sig(state_path)
+        if s_sig != last_state_sig:
+            last_state_sig = s_sig
+            state = read_json_safe(state_path, default={}) if s_sig is not None else {}
+            cached_persisted = extract_persisted_handshake(state)
+        if cached_persisted is not None:
+            return {
+                "status": str(cached_persisted["status"]),
+                "source": str(cached_persisted["source"]),
+                "permissions_verified": bool(cached_persisted.get("permissions_verified", False)),
+            }
 
         sig = _transcript_signature(dest_transcript)
         if sig is not None:
@@ -657,26 +803,30 @@ def await_handshake(
                     expected_handoff_id=handoff_id,
                 )
             if cached_scan is not None:
-                return (
-                    str(cached_scan["status"]),
-                    str(cached_scan["source"]),
-                    bool(cached_scan.get("permissions_verified", False)),
-                )
+                return cached_scan
         return None
 
     while True:
         found = _check_local_handshake()
         if found is not None:
-            return _make_result(*found)
+            return _make_result(
+                str(found["status"]),
+                str(found["source"]),
+                bool(found.get("permissions_verified", False)),
+                mismatches=found.get("mismatches"),
+                reason=found.get("reason"),
+            )
 
         now = time.monotonic()
         if client is not None and (now - last_rpc_check) >= rpc_interval:
             last_rpc_check = now
             try:
                 conv = client.get_conversation(dest_id)
+                last_rpc_error = None
             except PermissionDeniedError:
                 raise
-            except ConversationServiceError:
+            except ConversationServiceError as exc:
+                last_rpc_error = str(exc)
                 conv = None
 
             if conv is not None:
@@ -689,9 +839,19 @@ def await_handshake(
                 elif run_state == "RUN_STATE_IDLE" and (
                     saw_running or _transcript_has_planner_response(dest_transcript)
                 ):
+                    # Brief flush grace window so asynchronous transcript writes can settle.
+                    grace_rem = min(_IDLE_FLUSH_GRACE_SECONDS, max(0.0, deadline - time.monotonic()))
+                    if grace_rem > 0:
+                        time.sleep(grace_rem)
                     found_after_idle = _check_local_handshake()
                     if found_after_idle is not None:
-                        return _make_result(*found_after_idle)
+                        return _make_result(
+                            str(found_after_idle["status"]),
+                            str(found_after_idle["source"]),
+                            bool(found_after_idle.get("permissions_verified", False)),
+                            mismatches=found_after_idle.get("mismatches"),
+                            reason=found_after_idle.get("reason"),
+                        )
                     return _make_result("handshake-missing", "run_state_idle", False)
 
         remaining = deadline - time.monotonic()
@@ -699,4 +859,4 @@ def await_handshake(
             break
         time.sleep(min(_LOCAL_CHECK_SLICE_SECONDS, rpc_interval, remaining))
 
-    return _make_result("timeout", "timeout", False)
+    return _make_result("timeout", "timeout", False, rpc_error=last_rpc_error)

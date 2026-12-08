@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import os
-import select
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -13,6 +13,31 @@ from typing import Any
 GIT_TIMEOUT_SEC = 10.0
 MAX_UNTRACKED_FILES_HASHED = 256
 MAX_UNTRACKED_FILE_BYTES = 1_048_576
+_GIT_ENV_STRIP_KEYS = frozenset(
+    {
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+    }
+)
+_GIT_WORKSPACE_KINDS = frozenset({"primary git checkout", "linked worktree"})
+
+
+def _clean_git_env() -> dict[str, str]:
+    """Return process env with git repo-override variables stripped and C locale enforced."""
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_STRIP_KEYS}
+    env["LC_ALL"] = "C"
+    return env
+
+
+def _safe_resolve(raw: str | Path) -> Path | None:
+    try:
+        return Path(raw).expanduser().resolve()
+    except OSError:
+        return None
 
 
 def run_git(cwd: Path, git_args: list[str]) -> subprocess.CompletedProcess[str] | None:
@@ -23,6 +48,7 @@ def run_git(cwd: Path, git_args: list[str]) -> subprocess.CompletedProcess[str] 
         return subprocess.run(
             ["git", *git_args],
             cwd=str(cwd),
+            env=_clean_git_env(),
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -34,8 +60,24 @@ def run_git(cwd: Path, git_args: list[str]) -> subprocess.CompletedProcess[str] 
         return None
 
 
+def _run_git_bytes(cwd: Path, git_args: list[str]) -> subprocess.CompletedProcess[bytes] | None:
+    if not cwd.is_dir():
+        return None
+    try:
+        return subprocess.run(
+            ["git", *git_args],
+            cwd=str(cwd),
+            env=_clean_git_env(),
+            capture_output=True,
+            timeout=GIT_TIMEOUT_SEC,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
 def hash_git_diff(repo_root: Path, *, unborn_head: bool) -> str | None:
-    """Stream-hash `git diff HEAD` (or `--cached` + worktree diff for unborn HEAD) with a strict deadline."""
+    """Stream-hash `git diff HEAD` (or `--cached` + worktree diff for unborn HEAD) cross-platform."""
     if not repo_root.is_dir():
         return None
     diff_cmds = (
@@ -48,6 +90,7 @@ def hash_git_diff(repo_root: Path, *, unborn_head: bool) -> str | None:
     )
     hasher = hashlib.sha256()
     deadline = time.monotonic() + GIT_TIMEOUT_SEC
+    clean_env = _clean_git_env()
 
     for idx, diff_cmd in enumerate(diff_cmds):
         if idx > 0:
@@ -56,6 +99,7 @@ def hash_git_diff(repo_root: Path, *, unborn_head: bool) -> str | None:
             proc = subprocess.Popen(
                 diff_cmd,
                 cwd=str(repo_root),
+                env=clean_env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
             )
@@ -63,89 +107,144 @@ def hash_git_diff(repo_root: Path, *, unborn_head: bool) -> str | None:
             return None
 
         assert proc.stdout is not None
-        fd = proc.stdout.fileno()
+        read_error: list[BaseException] = []
+
+        def _drain(stream: Any) -> None:
+            try:
+                while True:
+                    chunk = stream.read(65_536)
+                    if not chunk:
+                        break
+                    hasher.update(chunk)
+            except BaseException as exc:  # pragma: no cover - defensive pipe cleanup
+                read_error.append(exc)
+
+        reader = threading.Thread(target=_drain, args=(proc.stdout,), daemon=True)
+        reader.start()
         try:
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise subprocess.TimeoutExpired(diff_cmd, GIT_TIMEOUT_SEC)
-                ready, _, _ = select.select([fd], [], [], remaining)
-                if not ready:
-                    raise subprocess.TimeoutExpired(diff_cmd, GIT_TIMEOUT_SEC)
-                chunk = os.read(fd, 65_536)
-                if not chunk:
-                    break
-                hasher.update(chunk)
-            wait_remaining = max(0.0, deadline - time.monotonic())
-            rc = proc.wait(timeout=wait_remaining)
+            remaining = max(0.0, deadline - time.monotonic())
+            rc = proc.wait(timeout=remaining)
+            join_remaining = max(0.05, deadline - time.monotonic())
+            reader.join(timeout=join_remaining)
+            if reader.is_alive():
+                raise subprocess.TimeoutExpired(diff_cmd, GIT_TIMEOUT_SEC)
         except (OSError, subprocess.SubprocessError):
             proc.kill()
             proc.wait()
+            reader.join(timeout=0.5)
             return None
         finally:
-            proc.stdout.close()
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
 
-        if rc != 0:
+        if rc != 0 or read_error:
             return None
 
     return hasher.hexdigest()
 
 
-def hash_git_porcelain(repo_root: Path) -> str | None:
-    """Hash `git status --porcelain -z -uall` plus bounded untracked file/symlink contents."""
-    if not repo_root.is_dir():
-        return None
-    proc = run_git(repo_root, ["status", "--porcelain", "-z", "-uall"])
+def _scan_git_status_and_porcelain(
+    repo_root: Path,
+) -> tuple[bool, str, str | None, str | None]:
+    """Run one `git status --porcelain -z -uall` to compute dirty summary and content digest."""
+    proc = _run_git_bytes(
+        repo_root, ["-c", "core.quotepath=false", "status", "--porcelain", "-z", "-uall"]
+    )
     if not proc or proc.returncode != 0:
-        return None
+        return False, "unknown", None, None
+
     raw = proc.stdout
     hasher = hashlib.sha256()
-    hasher.update(raw.encode("utf-8", errors="replace"))
+    hasher.update(raw)
+    deadline = time.monotonic() + GIT_TIMEOUT_SEC
 
+    display_lines: list[str] = []
     untracked_hashed = 0
-    entries = raw.split("\x00")
+    untracked_truncated = 0
+    entries = raw.split(b"\x00")
     idx = 0
     while idx < len(entries):
         entry = entries[idx]
         idx += 1
         if not entry or len(entry) < 4:
             continue
-        code = entry[:2]
-        rel_path = entry[3:]
-        # Rename/copy entries consume an extra NUL-separated source path token.
+        code = entry[:2].decode("ascii", errors="replace")
+        rel_bytes = entry[3:]
+        rel_display = rel_bytes.decode("utf-8", errors="replace")
+
         if code[0] in {"R", "C"} or code[1] in {"R", "C"}:
-            idx += 1
+            src_display = ""
+            if idx < len(entries):
+                src_display = entries[idx].decode("utf-8", errors="replace")
+                idx += 1
+            display_lines.append(f"{code} {src_display} -> {rel_display}" if src_display else f"{code} {rel_display}")
             continue
-        if code != "??" or untracked_hashed >= MAX_UNTRACKED_FILES_HASHED:
+
+        display_lines.append(f"{code} {rel_display}")
+        if code != "??":
             continue
-        candidate = repo_root / rel_path
-        hasher.update(b"\x00UNTRACKED:" + rel_path.encode("utf-8", errors="replace") + b":")
+        if untracked_hashed >= MAX_UNTRACKED_FILES_HASHED or time.monotonic() >= deadline:
+            untracked_truncated += 1
+            continue
+
+        try:
+            rel_fs = os.fsdecode(rel_bytes)
+            candidate = repo_root / rel_fs
+        except (ValueError, OSError):
+            hasher.update(b"\x00UNTRACKED:" + rel_bytes + b":unreadable")
+            untracked_hashed += 1
+            continue
+
+        hasher.update(b"\x00UNTRACKED:" + rel_bytes + b":")
         try:
             if candidate.is_symlink():
-                hasher.update(
-                    b"symlink:" + os.readlink(candidate).encode("utf-8", errors="replace")
-                )
+                target_bytes = os.fsencode(os.readlink(candidate))
+                hasher.update(b"symlink:" + target_bytes)
                 untracked_hashed += 1
             elif candidate.is_file():
                 size = candidate.stat().st_size
                 if size <= MAX_UNTRACKED_FILE_BYTES:
-                    hasher.update(candidate.read_bytes())
+                    data = candidate.read_bytes()
+                    hasher.update(f"file:{len(data)}:".encode("ascii") + data)
                 else:
                     hasher.update(f"oversize:{size}".encode("ascii"))
                 untracked_hashed += 1
         except OSError:
             hasher.update(b"unreadable")
-    return hasher.hexdigest()
+
+    if untracked_truncated > 0:
+        hasher.update(f"\x00UNTRACKED_TRUNCATED:{untracked_truncated}".encode("ascii"))
+
+    dirty = bool(display_lines)
+    status_summary = f"dirty ({len(display_lines)} changed)" if dirty else "clean"
+    dirty_summary: str | None = None
+    if dirty:
+        preview = [ln.rstrip() for ln in display_lines[:8]]
+        if len(display_lines) > 8:
+            preview.append(f"...(+{len(display_lines) - 8} more)")
+        dirty_summary = "; ".join(preview)
+
+    return dirty, status_summary, dirty_summary, hasher.hexdigest()
+
+
+def hash_git_porcelain(repo_root: Path) -> str | None:
+    """Hash `git status --porcelain -z -uall` plus bounded untracked file/symlink contents."""
+    if not repo_root.is_dir():
+        return None
+    _, _, _, digest = _scan_git_status_and_porcelain(repo_root)
+    return digest
 
 
 def _probe_tracked_repo(base_cwd: Path, raw_path: Path) -> dict[str, Any]:
     candidate = Path(raw_path).expanduser()
     if not candidate.is_absolute():
         candidate = base_cwd / candidate
-    resolved = candidate.resolve()
-    if not resolved.is_dir():
+    resolved = _safe_resolve(candidate)
+    if resolved is None or not resolved.is_dir():
         return {
-            "path": str(resolved),
+            "path": str(resolved or candidate),
             "exists": False,
             "workspace_kind": "missing",
             "repo_root": None,
@@ -177,7 +276,7 @@ def _resolve_git_path(base: Path, raw: str) -> Path:
     candidate = Path(raw.strip())
     if not candidate.is_absolute():
         candidate = base / candidate
-    return candidate.resolve()
+    return _safe_resolve(candidate) or candidate
 
 
 def detect_workspace_info(
@@ -188,24 +287,17 @@ def detect_workspace_info(
     track_repos: list[Path] | None = None,
 ) -> dict[str, Any]:
     """Detect workspace kind, resolved paths, git identity/diff hash, and compatibility."""
-    resolved_cwd = Path(cwd).expanduser().resolve()
+    resolved_cwd = _safe_resolve(cwd) or Path(cwd).expanduser()
 
     resolved_roots: list[Path] = []
     for root in workspace_roots or []:
-        r_res = Path(root).expanduser().resolve()
-        if r_res not in resolved_roots:
+        r_res = _safe_resolve(root)
+        if r_res is not None and r_res not in resolved_roots:
             resolved_roots.append(r_res)
 
     matching_roots = [r for r in resolved_roots if resolved_cwd.is_relative_to(r)]
     matched_root = (
         max(matching_roots, key=lambda p: len(p.parts)) if matching_roots else None
-    )
-
-    inside_proc = run_git(resolved_cwd, ["rev-parse", "--is-inside-work-tree"])
-    in_work_tree = bool(
-        inside_proc
-        and inside_proc.returncode == 0
-        and inside_proc.stdout.strip() == "true"
     )
 
     repo_root: Path | None = None
@@ -218,65 +310,77 @@ def detect_workspace_info(
     dirty_summary: str | None = None
     diff_sha256: str | None = None
     porcelain_sha256: str | None = None
+    git_error: str | None = None
 
-    if in_work_tree:
-        top_proc = run_git(resolved_cwd, ["rev-parse", "--show-toplevel"])
-        gd_proc = run_git(resolved_cwd, ["rev-parse", "--git-dir"])
-        gcd_proc = run_git(resolved_cwd, ["rev-parse", "--git-common-dir"])
-
-        if (
-            top_proc
-            and gd_proc
-            and gcd_proc
-            and top_proc.returncode == 0
-            and gd_proc.returncode == 0
-            and gcd_proc.returncode == 0
-        ):
-            repo_root = Path(top_proc.stdout.strip()).resolve()
-            repo_name = repo_root.name
-            git_dir = _resolve_git_path(resolved_cwd, gd_proc.stdout)
-            git_common_dir = _resolve_git_path(resolved_cwd, gcd_proc.stdout)
-            workspace_kind = (
-                "linked worktree"
-                if git_dir != git_common_dir
-                else "primary git checkout"
-            )
-
-            head_proc = run_git(repo_root, ["rev-parse", "HEAD"])
-            if head_proc and head_proc.returncode == 0:
-                head = head_proc.stdout.strip()
-            else:
-                unborn_head = True
-
-            branch_proc = run_git(repo_root, ["rev-parse", "--abbrev-ref", "HEAD"])
-            if branch_proc and branch_proc.returncode == 0:
-                branch = branch_proc.stdout.strip()
-            else:
-                sym_proc = run_git(repo_root, ["symbolic-ref", "--short", "HEAD"])
-                if sym_proc and sym_proc.returncode == 0:
-                    branch = sym_proc.stdout.strip()
-
-            st_proc = run_git(repo_root, ["status", "--porcelain", "-uall"])
-            if st_proc and st_proc.returncode == 0:
-                all_lines = [ln for ln in st_proc.stdout.splitlines() if ln.strip()]
-                dirty = bool(all_lines)
-                status_summary = (
-                    f"dirty ({len(all_lines)} changed)" if dirty else "clean"
-                )
-                if dirty:
-                    preview = [ln.strip() for ln in all_lines[:8]]
-                    if len(all_lines) > 8:
-                        preview.append(f"...(+{len(all_lines) - 8} more)")
-                    dirty_summary = "; ".join(preview)
-            else:
-                status_summary = "unknown"
-
-            diff_sha256 = hash_git_diff(repo_root, unborn_head=unborn_head)
-            porcelain_sha256 = hash_git_porcelain(repo_root)
-        else:
-            workspace_kind = "projectless directory"
-    else:
+    if not resolved_cwd.is_dir():
         workspace_kind = "projectless directory"
+    else:
+        inside_proc = run_git(resolved_cwd, ["rev-parse", "--is-inside-work-tree"])
+        if inside_proc is None:
+            workspace_kind = "git error"
+            status_summary = "git unavailable or timed out"
+            git_error = "git unavailable or timed out"
+        elif inside_proc.returncode == 0 and inside_proc.stdout.strip() == "true":
+            top_proc = run_git(resolved_cwd, ["rev-parse", "--show-toplevel"])
+            gd_proc = run_git(resolved_cwd, ["rev-parse", "--git-dir"])
+            gcd_proc = run_git(resolved_cwd, ["rev-parse", "--git-common-dir"])
+
+            if (
+                top_proc
+                and gd_proc
+                and gcd_proc
+                and top_proc.returncode == 0
+                and gd_proc.returncode == 0
+                and gcd_proc.returncode == 0
+            ):
+                repo_root = _safe_resolve(top_proc.stdout.strip()) or Path(top_proc.stdout.strip())
+                repo_name = repo_root.name
+                git_dir = _resolve_git_path(resolved_cwd, gd_proc.stdout)
+                git_common_dir = _resolve_git_path(resolved_cwd, gcd_proc.stdout)
+                workspace_kind = (
+                    "linked worktree"
+                    if git_dir != git_common_dir
+                    else "primary git checkout"
+                )
+
+                head_proc = run_git(repo_root, ["rev-parse", "HEAD"])
+                if head_proc and head_proc.returncode == 0:
+                    head = head_proc.stdout.strip()
+                else:
+                    unborn_head = True
+
+                branch_proc = run_git(repo_root, ["rev-parse", "--abbrev-ref", "HEAD"])
+                if branch_proc and branch_proc.returncode == 0:
+                    branch = branch_proc.stdout.strip()
+                else:
+                    sym_proc = run_git(repo_root, ["symbolic-ref", "--short", "HEAD"])
+                    if sym_proc and sym_proc.returncode == 0:
+                        branch = sym_proc.stdout.strip()
+
+                dirty, status_summary, dirty_summary, porcelain_sha256 = (
+                    _scan_git_status_and_porcelain(repo_root)
+                )
+                diff_sha256 = hash_git_diff(repo_root, unborn_head=unborn_head)
+            else:
+                workspace_kind = "git error"
+                status_summary = "git metadata probe failed"
+                git_error = "git metadata probe failed"
+        elif inside_proc.returncode == 0 and inside_proc.stdout.strip() == "false":
+            workspace_kind = "bare git repository"
+            status_summary = "bare or .git directory"
+            git_error = "inside bare repository or .git directory"
+        else:
+            stderr_low = (inside_proc.stderr or "").lower()
+            if "not a git repository" in stderr_low:
+                workspace_kind = "projectless directory"
+            elif "dubious ownership" in stderr_low:
+                workspace_kind = "git error"
+                status_summary = "git dubious ownership (configure safe.directory)"
+                git_error = inside_proc.stderr.strip() or "dubious ownership"
+            else:
+                workspace_kind = "git error"
+                status_summary = "git rev-parse failed"
+                git_error = inside_proc.stderr.strip() or f"git exited {inside_proc.returncode}"
 
     tracked_repos: list[dict[str, Any]] = []
     seen_tracked: set[str] = set()
@@ -286,10 +390,16 @@ def detect_workspace_info(
             seen_tracked.add(probed["path"])
             tracked_repos.append(probed)
 
-    if workspace_kind in {"primary git checkout", "linked worktree"}:
-        compatible = matched_root is not None
+    tracked_valid = all(
+        item.get("exists") is True and item.get("workspace_kind") in _GIT_WORKSPACE_KINDS
+        for item in tracked_repos
+    )
+    if workspace_kind in _GIT_WORKSPACE_KINDS:
+        compatible = matched_root is not None and tracked_valid
+    elif workspace_kind == "projectless directory":
+        compatible = bool(portable_projectless and resolved_cwd.is_dir() and tracked_valid)
     else:
-        compatible = bool(portable_projectless and resolved_cwd.is_dir())
+        compatible = False
 
     subdirectory_of_root = bool(
         matched_root is not None and resolved_cwd != matched_root
@@ -322,6 +432,8 @@ def detect_workspace_info(
     }
     if dirty_summary is not None:
         result["dirty_summary"] = dirty_summary
+    if git_error is not None:
+        result["git_error"] = git_error
     if tracked_repos:
         result["tracked_repos"] = tracked_repos
     return result
@@ -336,6 +448,10 @@ def format_workspace_compatibility_desc(ws_info: dict[str, Any]) -> str:
         if ws_info.get("subdirectory_of_root"):
             return f"compatible ({kind} subdirectory: {ws_info.get('relative_to_root')})"
         return "compatible"
+    if kind == "git error":
+        return f"needs-compatible-workspace ({ws_info.get('status_summary') or 'git error'})"
+    if kind == "bare git repository":
+        return "needs-compatible-workspace (bare repository or .git directory)"
     if kind == "linked worktree":
         return "needs-compatible-workspace (linked worktree outside declared workspace roots)"
     if kind == "projectless directory":
@@ -344,9 +460,6 @@ def format_workspace_compatibility_desc(ws_info: dict[str, Any]) -> str:
             "(projectless; pass --portable-projectless only if input is self-contained)"
         )
     return "needs-compatible-workspace (outside declared workspace roots)"
-
-
-_GIT_WORKSPACE_KINDS = frozenset({"primary git checkout", "linked worktree"})
 
 
 def _compare_git_fingerprints(
@@ -413,15 +526,25 @@ def _compare_tracked_repos(
     if isinstance(raw_obs, list):
         for item in raw_obs:
             if isinstance(item, dict) and isinstance(item.get("path"), str):
-                observed_map[str(Path(item["path"]).expanduser().resolve())] = item
+                res = _safe_resolve(item["path"])
+                if res is not None:
+                    observed_map[str(res)] = item
 
     mismatches: list[str] = []
     for exp in expected_list:
-        if not isinstance(exp, dict) or not isinstance(exp.get("path"), str):
+        if not isinstance(exp, dict) or not isinstance(exp.get("path"), str) or not exp["path"].strip():
+            mismatches.append("tracked_repo_mismatch: malformed tracked repository entry")
             continue
-        exp_path = str(Path(exp["path"]).expanduser().resolve())
-        obs = observed_map.get(exp_path) or _probe_tracked_repo(observed_cwd, Path(exp_path))
-        if exp.get("exists") is True and obs.get("exists") is not True:
+        exp_resolved = _safe_resolve(exp["path"])
+        if exp_resolved is None:
+            mismatches.append(f"tracked_repo_mismatch: unresolvable path {exp['path']!r}")
+            continue
+        exp_path = str(exp_resolved)
+        if exp.get("exists") is not True:
+            mismatches.append(f"tracked_repo_mismatch: {exp_path} source repo is missing or invalid")
+            continue
+        obs = observed_map.get(exp_path) or _probe_tracked_repo(observed_cwd, exp_resolved)
+        if obs.get("exists") is not True:
             mismatches.append(f"tracked_repo_mismatch: {exp_path} is missing")
             continue
         exp_kind = exp.get("workspace_kind")
@@ -444,7 +567,9 @@ def compare_workspace(
     Fails closed when not portable and expected_ws carries no verifiable expectations.
     """
     mismatches: list[str] = []
-    observed_cwd = Path(observed_ws["cwd"]).expanduser().resolve()
+    observed_cwd = _safe_resolve(observed_ws.get("cwd", ""))
+    if observed_cwd is None:
+        return [f"destination_directory_unresolvable: {observed_ws.get('cwd')!r}"]
 
     if portable:
         if not isinstance(expected_ws, dict) or not expected_ws:
@@ -492,27 +617,40 @@ def compare_workspace(
     if not has_expectation:
         return ["missing_workspace_expectations: expected workspace metadata is empty"]
 
+    if not observed_cwd.is_dir():
+        mismatches.append(f"destination_directory_missing: {observed_cwd}")
+
     if expected_kind and observed_ws.get("workspace_kind") != expected_kind:
         mismatches.append(
             f"workspace_kind_mismatch: expected {expected_kind!r}, "
             f"got {observed_ws.get('workspace_kind')!r}"
         )
 
+    if (
+        expected_ws.get("compatible") is True
+        and observed_ws.get("workspace_roots")
+        and observed_ws.get("compatible") is False
+    ):
+        mismatches.append(
+            "workspace_compatibility_mismatch: observed workspace is outside declared workspace roots"
+        )
+
     if expected_path_raw:
-        exp_resolved = Path(expected_path_raw).expanduser().resolve()
-        if observed_cwd != exp_resolved:
+        exp_resolved = _safe_resolve(expected_path_raw)
+        if exp_resolved is None:
+            mismatches.append(f"expected_path_unresolvable: {expected_path_raw!r}")
+        elif observed_cwd != exp_resolved:
             matched_root_str = observed_ws.get("matched_root")
+            exp_repo_res = _safe_resolve(expected_repo_root) if expected_repo_root else None
             subdir_ok = (
-                observed_ws.get("workspace_kind")
-                in {"primary git checkout", "linked worktree"}
+                observed_ws.get("workspace_kind") in _GIT_WORKSPACE_KINDS
                 and bool(observed_ws.get("compatible"))
                 and matched_root_str is not None
                 and exp_resolved.is_relative_to(Path(matched_root_str))
                 and exp_resolved.exists()
                 and (
                     expected_repo_root is None
-                    or observed_ws.get("repo_root")
-                    == str(Path(expected_repo_root).expanduser().resolve())
+                    or (exp_repo_res is not None and observed_ws.get("repo_root") == str(exp_repo_res))
                 )
             )
             if not subdir_ok:

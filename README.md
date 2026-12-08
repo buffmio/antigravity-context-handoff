@@ -84,13 +84,13 @@ You can initiate a handoff or inspect token usage at any time via natural langua
 
 The plugin works out of the box and **requires no configuration** for typical use.
 
-Built-in default context windows (matched by longest model-name prefix):
+Built-in conservative pre-compaction context budgets (matched by longest model-name prefix; override in config if you prefer a larger window):
 - **Gemini 4 Neon / Carbon / Hydrogen**: `512,000` tokens
 - **Other Gemini / GPT-5 / GPT-6**: `256,000` tokens
 - **Claude**: `200,000` tokens
 - **Unknown models**: Compaction and degradation alerts only (no percentage calculation)
 
-To configure a custom model window or adjust thresholds, create `~/.gemini/antigravity/plugin_data/context-handoff/config.json`:
+To configure a custom model window or adjust thresholds, create `config.json` in the plugin data directory (default `~/.gemini/antigravity/plugin_data/context-handoff/config.json`; CLI / IDE builds use their respective `antigravity-cli` / `antigravity-ide` data directory):
 
 ```json
 {
@@ -112,7 +112,7 @@ To configure a custom model window or adjust thresholds, create `~/.gemini/antig
 | `quality_check_steps` | One-shot step-count quality check threshold | Default `60` steps (requires `≥ 60K` tokens); set to `0` or `null` to disable |
 | `l1_ratio` | L1 advisory threshold | Default `0.70`; must satisfy `0 < l1_ratio < l2_ratio <= burst_l2_ratio <= 1.0` |
 | `l2_ratio` | L2 urgent alert threshold | Default `0.80`; invalid values fall back to defaults |
-| `burst_l2_ratio` | Early alert threshold for large upcoming outputs | Default `0.85`; triggers when `used + max(recent_max_delta, last_output_tokens + pending_est)` reaches this ratio |
+| `burst_l2_ratio` | Early alert threshold for large upcoming outputs | Default `0.85`; triggers when `used + max(recent_max_delta, pending_est)` reaches this ratio (where `used` matches Antigravity UI: `input_tokens + cache_read_tokens + output_tokens`) |
 
 > If `AGY_CLI_AUTO_COMPACT_OVERRIDE` is set (integer, `K`/`M`, or `%`), the plugin honors it directly without silently capping it to built-in defaults.
 
@@ -146,6 +146,8 @@ A compact `rules/AGENTS.md` rule stays silent on routine turns and enables proac
 7. **Close Source**: Evaluates all **4 safety gates** before archiving (`archived: true`) with read-back verification.
 8. **Honest Usage**: Reports per-conversation (`snapshot`) or cross-chain (`usage`) transcript totals; `savings_percent` remains `null` without a comparable control run.
 
+> **Host Integration Note**: Automated conversation creation and source archival rely on the local Antigravity `ConversationService` endpoint and `brain/<id>/.system_generated/logs/` layout. When that interface is unavailable or restricted, the plugin falls back to outputting the validated packet for manual copy while leaving the source conversation untouched.
+
 </details>
 
 <details>
@@ -158,10 +160,12 @@ PLUGIN_DIR="${HOME}/.gemini/config/plugins/context-handoff"
 CLI="${PLUGIN_DIR}/skills/context-handoff/scripts/handoff_cli.py"
 
 # Inspect real occupancy, compactions, and cumulative tokens for one transcript (read-only)
-python3 "${CLI}" snapshot /path/to/transcript.jsonl
+python3 "${CLI}" snapshot ~/.gemini/antigravity/brain/<conversation-id>/.system_generated/logs/transcript.jsonl
 
 # Aggregate real cumulative token usage across multiple transcripts in a handoff chain
-python3 "${CLI}" usage /path/to/source/transcript.jsonl /path/to/dest/transcript.jsonl
+python3 "${CLI}" usage \
+  ~/.gemini/antigravity/brain/<source-id>/.system_generated/logs/transcript.jsonl \
+  ~/.gemini/antigravity/brain/<dest-id>/.system_generated/logs/transcript.jsonl
 
 # Evaluate handoff readiness from persisted hook session state
 python3 "${CLI}" assess --from-state --conversation-id <conversation-id>

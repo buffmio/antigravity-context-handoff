@@ -84,13 +84,13 @@ git clone https://github.com/buffmio/antigravity-context-handoff.git ~/.gemini/c
 
 插件开箱即用，**常规场景无需配置**。
 
-内置模型默认上下文窗口大小（按模型名前缀匹配）：
+内置模型默认压缩前安全预算（按模型名前缀匹配；如需按模型理论上限调整，可在配置中覆盖）：
 - **Gemini 4 Neon / Carbon / Hydrogen**：`512,000` tokens
 - **其他 Gemini / GPT-5 / GPT-6**：`256,000` tokens
 - **Claude**：`200,000` tokens
 - **未识别模型**：不计算占用百分比，仅在发生压缩或出现退化信号时提醒
 
-如需为自定义模型指定窗口上限或调整提醒阈值，可创建 `~/.gemini/antigravity/plugin_data/context-handoff/config.json`：
+如需为自定义模型指定窗口上限或调整提醒阈值，可在插件数据目录下创建 `config.json`（默认路径 `~/.gemini/antigravity/plugin_data/context-handoff/config.json`，CLI / IDE 端随对应宿主数据目录 `antigravity-cli` / `antigravity-ide` 变化）：
 
 ```json
 {
@@ -112,7 +112,7 @@ git clone https://github.com/buffmio/antigravity-context-handoff.git ~/.gemini/c
 | `quality_check_steps` | 单会话步数质量检查阈值 | 默认 `60` 步（需达到 `≥ 60K` tokens），设为 `0` 或 `null` 可关闭 |
 | `l1_ratio` | L1 建议交接阈值 | 默认 `0.70`，需满足 `0 < l1_ratio < l2_ratio <= burst_l2_ratio <= 1.0` |
 | `l2_ratio` | L2 紧急提醒阈值 | 默认 `0.80`，配置无效时自动回退默认值 |
-| `burst_l2_ratio` | 突发增长前瞻预警阈值 | 默认 `0.85`，按 `当前占用 + max(近期最大单步增幅, 上轮输出 + 待发送估算)` 提前预警 |
+| `burst_l2_ratio` | 突发增长前瞻预警阈值 | 默认 `0.85`，按 `当前占用 + max(近期最大单步增幅, 待发送估算)` 提前预警（当前占用与 Antigravity 界面一致，按 `input_tokens + cache_read_tokens + output_tokens` 统计） |
 
 > 若环境中设置了 `AGY_CLI_AUTO_COMPACT_OVERRIDE`（支持正整数、`K`/`M` 或 `%`），插件将直接遵循该配置，不以内置默认值静默截断。
 
@@ -146,6 +146,8 @@ git clone https://github.com/buffmio/antigravity-context-handoff.git ~/.gemini/c
 7. **安全归档（Close Source）**：全部通过 **4 项安全检查**后以可恢复方式归档旧会话并回读确认。
 8. **诚实记账（Honest Usage）**：通过 `snapshot` / `usage` 统计单会话或跨交接链的真实 token 消耗；无对照基准时 `savings_percent` 恒为 `null`。
 
+> **宿主接口说明**：自动创建新会话与自动归档旧会话依赖本地 Antigravity `ConversationService` 接口及 `brain/<id>/.system_generated/logs/` 目录布局。在接口不可用或受限的环境中，插件会自动降级为输出完整已校验的交接包供手动复制，并保持旧会话不被修改。
+
 </details>
 
 <details>
@@ -158,10 +160,12 @@ PLUGIN_DIR="${HOME}/.gemini/config/plugins/context-handoff"
 CLI="${PLUGIN_DIR}/skills/context-handoff/scripts/handoff_cli.py"
 
 # 只读查看单个会话的真实上下文占用、压缩次数与累计用量
-python3 "${CLI}" snapshot /path/to/transcript.jsonl
+python3 "${CLI}" snapshot ~/.gemini/antigravity/brain/<conversation-id>/.system_generated/logs/transcript.jsonl
 
 # 汇总整条交接链上多个会话的真实累计 token 消耗
-python3 "${CLI}" usage /path/to/source/transcript.jsonl /path/to/dest/transcript.jsonl
+python3 "${CLI}" usage \
+  ~/.gemini/antigravity/brain/<source-id>/.system_generated/logs/transcript.jsonl \
+  ~/.gemini/antigravity/brain/<dest-id>/.system_generated/logs/transcript.jsonl
 
 # 基于后台监测状态评估某个会话是否需要交接
 python3 "${CLI}" assess --from-state --conversation-id <conversation-id>

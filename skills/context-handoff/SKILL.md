@@ -5,7 +5,7 @@ description: Prepare, validate, dispatch, verify, and optionally close lossless 
 
 # Context Handoff
 
-Use the single unified CLI (`$CLI`, default `~/.gemini/config/plugins/context-handoff/skills/context-handoff/scripts/handoff_cli.py`, or `$PLUGIN_DIR/skills/context-handoff/scripts/handoff_cli.py`) exposing 10 deterministic subcommands: `assess`, `prepare`, `validate`, `dispatch`, `await-handshake`, `confirm`, `close-source`, `snapshot`, `usage`, and `status`. When using a custom `--data-dir`, pass the same `--data-dir` to every subcommand in the workflow. Never fork full-history context; every transfer uses an explicit validated packet and two-sided handshake.
+Use the single unified CLI (`$CLI`, located at [scripts/handoff_cli.py](./scripts/handoff_cli.py) relative to this `SKILL.md`, e.g. `~/.gemini/config/plugins/context-handoff/skills/context-handoff/scripts/handoff_cli.py`) exposing 10 deterministic subcommands: `assess`, `prepare`, `validate`, `dispatch`, `await-handshake`, `confirm`, `close-source`, `snapshot`, `usage`, and `status`. When using a custom `--data-dir`, pass the same `--data-dir` to every subcommand in the workflow. Never fork full-history context; every transfer uses an explicit validated packet and two-sided handshake.
 
 ## Non-Negotiable Guarantees
 

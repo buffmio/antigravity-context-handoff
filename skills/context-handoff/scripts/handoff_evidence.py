@@ -13,7 +13,8 @@ if str(_SCRIPT_DIR) not in sys.path:
 
 from handoff_core import (  # noqa: E402
     ACCOUNTING_BASIS,
-    _FAILED_STEP_STATUSES,
+    FAILED_STEP_STATUSES,
+    IN_PROGRESS_STEP_STATUSES,
     format_utc_z,
     is_compaction_drop,
     is_explicit_compaction_step,
@@ -105,6 +106,8 @@ def resolve_transcript_path(
 
     explicit_id: str | None = None
     if conversation_id is not None:
+        if not isinstance(conversation_id, str):
+            raise ValueError(f"conversation_id must be a string: {conversation_id!r}")
         explicit_id = conversation_id.strip()
         if not explicit_id:
             raise ValueError("conversation_id must not be empty")
@@ -128,6 +131,7 @@ class AntigravityTranscriptLedger:
 
     def __init__(self) -> None:
         self.last_step_index: int | None = None
+        self.last_step_in_progress: bool = False
         self.steps_observed: int = 0
         self.planner_steps: int = 0
         self.uncached_sum: int = 0
@@ -156,6 +160,10 @@ class AntigravityTranscriptLedger:
         upper_type = step_type.strip().upper() if isinstance(step_type, str) else ""
         explicit_compaction = is_explicit_compaction_step(step)
 
+        step_status = step.get("status")
+        upper_status = step_status.strip().upper() if isinstance(step_status, str) else ""
+        is_in_progress = upper_status in IN_PROGRESS_STEP_STATUSES
+
         if "step_index" in step:
             step_index = _validate_non_negative_int(step["step_index"], "step_index")
             if self.last_step_index is not None:
@@ -172,12 +180,17 @@ class AntigravityTranscriptLedger:
                     self.last_token_model = None
                     self.rewind_count += 1
                 elif step_index == self.last_step_index:
-                    if upper_type == "PLANNER_RESPONSE" or explicit_compaction:
+                    if self.last_step_in_progress and not is_in_progress:
+                        # Allow an in-progress step (RUNNING/PENDING) to settle into a terminal state.
+                        pass
+                    elif upper_type == "PLANNER_RESPONSE" or explicit_compaction:
                         raise ValueError(
                             f"duplicate token/compaction step index: {step_index}"
                         )
-                    return
+                    else:
+                        return
             self.last_step_index = step_index
+            self.last_step_in_progress = is_in_progress
 
         self.steps_observed += 1
 
@@ -188,21 +201,22 @@ class AntigravityTranscriptLedger:
         if upper_type != "PLANNER_RESPONSE":
             return
 
+        if is_in_progress:
+            return
+
         uncached = _validate_optional_counter(step.get("input_tokens"), "input_tokens")
         cached = _validate_optional_counter(
             step.get("cache_read_tokens"), "cache_read_tokens"
         )
         output = _validate_optional_counter(step.get("output_tokens"), "output_tokens")
 
-        step_status = step.get("status")
-        is_failed_no_tokens = (
-            isinstance(step_status, str)
-            and step_status.strip().upper() in _FAILED_STEP_STATUSES
-            and uncached is None
-            and cached is None
-            and output is None
+        is_failed_zero_or_empty = (
+            upper_status in FAILED_STEP_STATUSES
+            and (uncached is None or uncached == 0)
+            and (cached is None or cached == 0)
+            and (output is None or output == 0)
         )
-        if is_failed_no_tokens:
+        if is_failed_zero_or_empty:
             return
 
         self.planner_steps += 1
@@ -237,7 +251,7 @@ class AntigravityTranscriptLedger:
             self.output_sum += output
 
         if uncached is not None and cached is not None:
-            context_tokens = uncached + cached
+            context_tokens = uncached + cached + (output or 0)
             if self.pending_explicit_compaction:
                 # Explicit CHECKPOINT/COMPACT step already recorded this compaction.
                 self.pending_explicit_compaction = False
@@ -311,6 +325,7 @@ def snapshot(
     ledger = AntigravityTranscriptLedger()
     past_cutoff = False
     tail_last_step_index: int | None = None
+    tail_last_in_progress = False
 
     with open(resolved, "r", encoding="utf-8") as handle:
         for lineno, raw_line in enumerate(handle, start=1):
@@ -344,6 +359,11 @@ def snapshot(
                     raise ValueError(f"Invalid timestamp at line {lineno}: {ts_raw!r}")
                 step_dt = parse_iso_utc(ts_raw)
 
+            step_status_raw = step.get("status")
+            tail_in_progress = (
+                isinstance(step_status_raw, str)
+                and step_status_raw.strip().upper() in IN_PROGRESS_STEP_STATUSES
+            )
             if "step_index" in step:
                 idx = _validate_non_negative_int(step["step_index"], "step_index")
                 if tail_last_step_index is not None:
@@ -353,14 +373,18 @@ def snapshot(
                                 f"non-monotonic step index: {idx} < {tail_last_step_index}"
                             )
                     elif idx == tail_last_step_index:
-                        if upper_type == "PLANNER_RESPONSE" or is_explicit_compaction_step(step):
+                        if tail_last_in_progress and not tail_in_progress:
+                            pass
+                        elif upper_type == "PLANNER_RESPONSE" or is_explicit_compaction_step(step):
                             raise ValueError(
                                 f"duplicate token/compaction step index: {idx}"
                             )
-                        if cutoff_dt is not None and step_dt is not None and step_dt > cutoff_dt:
-                            past_cutoff = True
-                        continue
+                        else:
+                            if cutoff_dt is not None and step_dt is not None and step_dt > cutoff_dt:
+                                past_cutoff = True
+                            continue
                 tail_last_step_index = idx
+                tail_last_in_progress = tail_in_progress
 
             if cutoff_dt is not None and step_dt is not None and step_dt > cutoff_dt:
                 past_cutoff = True
@@ -389,6 +413,7 @@ def aggregate_usage(paths: list[str | Path]) -> tuple[dict[str, Any], int]:
     seen_paths: set[Path] = set()
     seen_conv_ids: set[str] = set()
     expected_basis: str | None = None
+    mixed_basis_seen = False
 
     if not paths:
         errors.append(
@@ -419,6 +444,7 @@ def aggregate_usage(paths: list[str | Path]) -> tuple[dict[str, Any], int]:
             if expected_basis is None:
                 expected_basis = basis
             elif basis != expected_basis:
+                mixed_basis_seen = True
                 raise ValueError(
                     f"Mixed accounting_basis: {basis!r} != {expected_basis!r}"
                 )
@@ -459,9 +485,9 @@ def aggregate_usage(paths: list[str | Path]) -> tuple[dict[str, Any], int]:
         payload = {
             "valid": False,
             "accounting_basis": (
-                expected_basis
-                if len({s["accounting_basis"] for s in sessions}) <= 1
-                else None
+                None
+                if mixed_basis_seen or len({s["accounting_basis"] for s in sessions}) > 1
+                else expected_basis
             ),
             "session_count": len(sessions),
             "usage": {field: None for field in USAGE_FIELDS},
