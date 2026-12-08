@@ -5,7 +5,7 @@
 <h1 align="center">Antigravity Context Handoff</h1>
 
 <p align="center">
-  <strong>Monitor context usage in long Antigravity conversations and hand off work cleanly to a fresh session before quality degrades.</strong>
+  <strong>Monitor context usage and session health in long Antigravity conversations, and hand off work cleanly to a fresh session before quality declines.</strong>
 </p>
 
 <p align="center">
@@ -21,9 +21,9 @@
 
 ---
 
-During long coding conversations, filling up the context window makes agents prone to forgetting constraints, re-reading files, repeating failed attempts, or losing important details after automatic compaction.
+In extended coding conversations, accumulating context makes models more likely to overlook earlier constraints, re-read the same files, repeat failed attempts, or lose important details after automatic compaction.
 
-**Antigravity Context Handoff** is a zero-dependency native Antigravity plugin that monitors context usage and session quality in the background. When context runs low or quality declines, it notifies you and transfers your goal, verified progress, open items, and discarded approaches into a clean new conversation. The new session verifies workspace consistency before continuing, and the source conversation is archived rather than deleted.
+**Antigravity Context Handoff** is a zero-dependency native Antigravity plugin that tracks context occupancy and session health in the background. When the context window gets tight or quality begins to decline, it alerts you and transfers your goal, verified progress, open items, and ruled-out approaches into a clean new session. The destination session verifies workspace parity before continuing, and the original conversation is archived rather than deleted.
 
 ## Installation
 
@@ -44,53 +44,60 @@ git clone https://github.com/buffmio/antigravity-context-handoff.git ~/.gemini/c
 - **Update**: Re-run the `agy plugin install` command above, or run `git -C ~/.gemini/config/plugins/context-handoff pull`.
 - **Disable / Uninstall**: Manage the plugin on Antigravity's **Customizations** page, or remove `~/.gemini/config/plugins/context-handoff` if installed manually.
 
+## Key Capabilities
+
+- **Background Health Monitoring**: Quietly tracks context occupancy, step count, and compaction events (`input_tokens + cache_read_tokens + output_tokens`, matching the Antigravity UI) while watching for warning signs such as repeated retries, redundant file reads, and truncated large outputs—alerting you only when action is warranted.
+- **Structured Session Handoff**: Instead of copying lengthy chat history, summarizes the current state into a focused handoff document that separates **verified results (`VERIFIED`)** from **unverified or open items (`UNVERIFIED`)**, preserves constraints and ruled-out paths, and blocks common secrets or unfinished placeholders.
+- **Workspace Verification & Safe Archival**: Before the new session continues work, it verifies that the directory, git branch, uncommitted changes, and untracked files match the source session (supporting primary checkouts, linked worktrees inside the workspace, and non-git directories with nested subrepos). Only after verification and user authorization is the source conversation archived—recoverable anytime and never deleted.
+- **Accurate Token Usage Reporting**: Inspect current context occupancy, compaction count, and cumulative token consumption for a single session or across a multi-hop handoff chain.
+
 ## Usage
 
 Once installed and enabled, **daily usage requires no manual commands**.
 
-### 1. Automatic Monitoring
+### 1. Automatic Alerts
 
-The plugin silently tracks context occupancy and conversation quality, surfacing alerts only when action is warranted:
+The plugin stays silent during routine turns and intervenes only when the following conditions are met:
 
 | Level | Trigger | Behavior |
 | :--- | :--- | :--- |
-| **Quality Check** | Context reaches `200,000` tokens, step count grows high, or early degradation signals appear (repeated retries, redundant reads, etc.) | Prompts the agent to evaluate session health before quality degrades further. |
-| **L1 Advisory** | Context occupancy reaches `70%`, or multiple degradation signals appear together | Recommends handing off to a new conversation at the next safe checkpoint. |
-| **L2 Urgent / Post-Compaction** | Occupancy reaches `80%`, projected next-step growth approaches `85%`, or automatic compaction has occurred | Strongly recommends an immediate handoff; after compaction, also instructs the agent to re-verify on-disk state rather than relying on compacted history. |
+| **Quality Check** | Context reaches `200,000` tokens, step count grows high, or early warning signs appear (repeated retries, redundant reads, etc.) | Prompts the agent to evaluate session health; if no issues are found, it stays silent and continues normally. |
+| **L1 Advisory** | Context occupancy reaches `70%`, or multiple warning signs appear together | Lets the agent finish the current reply, then notes context usage and suggests switching to a fresh session at the next safe checkpoint. |
+| **L2 Urgent / Post-Compaction** | Context occupancy reaches `80%`, `70%+` combined with warning signs, projected next-step growth approaches `85%`, or automatic compaction has occurred | Recommends an immediate handoff; after compaction, also instructs the agent to re-verify on-disk files rather than relying on compacted history. |
 
 ### 2. Manual Trigger
 
-You can initiate a handoff or inspect token usage at any time via natural language, `/context-handoff`, or the built-in starter prompts:
+You can initiate an assessment, handoff, or usage report anytime via natural language, `/context-handoff`, or the built-in prompts:
 
 - *"Assess current context pressure and decide whether to hand off"*
 - *"Prepare and dispatch a verified context handoff to a fresh conversation"*
 - *"Report honest token usage for this conversation"*
 
-### 3. Handoff Flow
+### 3. Handoff Workflow
 
-1. **Wait for a safe checkpoint**: Active file edits, builds, and tests are allowed to finish before starting a transfer.
-2. **Build a structured summary**: Captures the goal, constraints, **verified results (`VERIFIED`)**, **unverified or open items (`UNVERIFIED`)**, and discarded approaches. Automatically blocks secrets and unresolved placeholders without copying the full prior conversation.
-3. **Create and verify the new session**: Opens an unpinned `Handoff: <goal>` conversation on the same model. The destination session checks that the workspace directory, git branch, and modifications match before continuing.
-4. **Safely archive the source session**: Only after the destination confirms parity is the original conversation archived (recoverable at any time, **never deleted**). If any verification fails, the source conversation remains intact.
+1. **Wait for a safe checkpoint**: Active file edits, builds, and tests complete before the handoff starts.
+2. **Generate and validate the summary**: Compiles the goal, constraints, verified findings (`VERIFIED`), open items (`UNVERIFIED`), and ruled-out approaches while validating required fields and blocking secrets or placeholders.
+3. **Create the new session and verify parity**: Opens a `Handoff: <goal>` conversation on the same model; the new session verifies workspace, git state, and permissions before proceeding.
+4. **Archive the source session after confirmation**: Only after destination verification and authorization is the source conversation archived. If any check fails, the source conversation remains untouched; if the local conversation service is unavailable, the validated summary is output directly for manual copy.
 
-## Key Guarantees
+## Privacy & Reliability
 
-- **Archive only, never delete**: Source archival requires all 4 safety gates to pass with read-back confirmation.
-- **Accurate token accounting**: Clearly distinguishes current context occupancy from cumulative token usage, without fabricating unproven token-savings percentages.
-- **Lightweight and privacy-preserving**: Background monitoring tracks compact metrics without storing conversation text or file paths, and fails open so regular chat turns are never blocked.
+- **Archive only, never delete**: Source archival requires destination verification, confirmed visibility, and explicit authorization, and remains recoverable at any time.
+- **No chat prose stored, never blocks turns**: Background monitoring records only token metrics, counts, and one-way short hashes—never conversation text or file paths—and steps aside automatically if any hook error occurs.
+- **Session isolation and automatic cleanup**: State is isolated per conversation, child subagent sessions are skipped so they never pollute parent metrics, and stale state files older than 30 days are pruned automatically.
 - **Zero third-party dependencies**: Implemented entirely with the Python 3.10+ standard library.
 
 ## Configuration (Optional)
 
-The plugin works out of the box and **requires no configuration** for typical use.
+The default settings cover common models out of the box—**most setups require no configuration**.
 
-Built-in conservative pre-compaction context budgets (matched by longest model-name prefix; override in config if you prefer a larger window):
+Built-in pre-compaction context budgets (matched by longest model-name prefix; override in config anytime):
 - **Gemini 4 Neon / Carbon / Hydrogen**: `512,000` tokens
-- **Other Gemini / GPT-5 / GPT-6**: `256,000` tokens
+- **Other Gemini, GPT-5 / GPT-6**: `256,000` tokens
 - **Claude**: `200,000` tokens
-- **Unknown models**: Compaction and degradation alerts only (no percentage calculation)
+- **Unrecognized models**: Percentage calculation is skipped, while compaction and warning-signal alerts remain active
 
-To configure a custom model window or adjust thresholds, create `config.json` in the plugin data directory (default `~/.gemini/antigravity/plugin_data/context-handoff/config.json`; CLI / IDE builds use their respective `antigravity-cli` / `antigravity-ide` data directory):
+To configure custom model windows or adjust thresholds, create `config.json` in the plugin data directory (default `~/.gemini/antigravity/plugin_data/context-handoff/config.json`; CLI and IDE builds use `antigravity-cli` / `antigravity-ide`):
 
 ```json
 {
@@ -105,61 +112,61 @@ To configure a custom model window or adjust thresholds, create `config.json` in
 }
 ```
 
-| Field | Purpose | Default & Notes |
+| Field | Purpose | Default & Rules |
 | :--- | :--- | :--- |
-| `context_windows` | Map of model name to window size (positive integer tokens) | Case-insensitive exact or longest-prefix match |
-| `quality_check_tokens` | One-shot absolute-token quality check threshold | Default `200000`; set to `0` or `null` to disable |
-| `quality_check_steps` | One-shot step-count quality check threshold | Default `60` steps (requires `≥ 60K` tokens); set to `0` or `null` to disable |
+| `context_windows` | Map of model name to context window size (positive integer tokens) | Case-insensitive exact or longest-prefix match |
+| `quality_check_tokens` | One-shot quality check threshold by token count | Default `200000`; set to `0` or `null` to disable |
+| `quality_check_steps` | One-shot quality check threshold by step count | Default `60` steps (requires `≥ 60K` tokens); set to `0` or `null` to disable |
 | `l1_ratio` | L1 advisory threshold | Default `0.70`; must satisfy `0 < l1_ratio < l2_ratio <= burst_l2_ratio <= 1.0` |
 | `l2_ratio` | L2 urgent alert threshold | Default `0.80`; invalid values fall back to defaults |
-| `burst_l2_ratio` | Early alert threshold for large upcoming outputs | Default `0.85`; triggers when `used + max(recent_max_delta, pending_est)` reaches this ratio (where `used` matches Antigravity UI: `input_tokens + cache_read_tokens + output_tokens`) |
+| `burst_l2_ratio` | Early alert threshold for large upcoming outputs | Default `0.85`; triggers when `used + max(recent_max_delta, pending_est)` reaches this ratio |
 
-> If `AGY_CLI_AUTO_COMPACT_OVERRIDE` is set (integer, `K`/`M`, or `%`), the plugin honors it directly without silently capping it to built-in defaults.
+> If `AGY_CLI_AUTO_COMPACT_OVERRIDE` is set (integer, `K`/`M`, or `%`), the plugin honors it directly without capping it to built-in defaults.
 
 ---
 
 ## Technical Reference
 
 <details>
-<summary><strong>Expand: Monitoring Signals, 8-Stage Protocol & Safety Guarantees</strong></summary>
+<summary><strong>Expand: Monitoring Signals, 8-Stage Protocol & Host Boundaries</strong></summary>
 
-### Objective Quality Signals
-Lightweight `SessionStart` and `PreInvocation` hooks incrementally parse transcript telemetry using privacy-safe short hashes (no `Stop` hook, never blocks turn completion, always fails open) to detect:
+### Automatically Detected Signals
+Background hooks register only on `SessionStart` and `PreInvocation` (never `Stop`, so turn completion is never slowed down) and incrementally read transcript telemetry using counts and short hashes without retaining conversation text to detect:
 - `long_trajectory`: extended step count in a single session
-- `tool_thrashing`: repeated failing attempts on the same operation
-- `redundant_reads`: repeatedly re-reading previously inspected files
-- `output_noise_pressure`: large tool outputs creating context noise pressure
-- `rewind_churn`: frequent rollbacks or repeated edits to the same target
+- `tool_thrashing`: repeated failing attempts on the same tool or command
+- `redundant_reads`: re-reading files already inspected earlier
+- `output_noise_pressure`: repeated truncated large tool outputs adding context noise
+- `rewind_churn`: frequent rollbacks and retries
 - `soft_trim_loss`: older tool outputs trimmed from context
-- `stale_exploration_phase`: transitioning from extensive read-only exploration to code edits
-- `l1_degradation_l2`: escalates L1 (`≥ 70%`) combined with `≥ 1` objective signal directly to L2
+- `stale_exploration_phase`: transitioning from extensive read-only exploration into code edits
+- `l1_degradation_l2`: escalates L1 (`≥ 70%`) combined with `≥ 1` signal directly to L2
 
-A compact `rules/AGENTS.md` rule stays silent on routine turns and enables proactive self-assessment if genuine degradation occurs.
+In parallel, [rules/AGENTS.md](rules/AGENTS.md) remains silent on routine turns and prompts self-assessment only when genuine degradation occurs or after noisy exploration.
 
-### Packet Validation & 8-Stage Protocol
-1. **Assess**: Evaluates hook telemetry, compactions, and degradation signals.
+### Summary Validation & 8-Stage Protocol
+1. **Assess**: Combines hook telemetry, compactions, and warning signals to determine handoff readiness.
 2. **Checkpoint**: Waits until active edits, builds, or tests settle.
-3. **Prepare & Validate**: Generates a validated **9-section** packet (supporting `--track-repo` nested subrepo fingerprints and `porcelain_sha256` untracked-file checks), scans for **15 secret patterns**, rejects placeholders, and enforces `VERIFIED` vs. `UNVERIFIED` separation.
-4. **Preflight & Dispatch**: Checks primary checkout or declared linked-worktree compatibility, opens `Handoff: <goal>`, and confirms visibility.
-5. **Bounded Wait**: Pauses source work for up to 60s using zero LLM tokens.
-6. **Atomic Handshake**: Destination replies in the user's language and runs one atomic `confirm` command to verify workspace, HEAD, diff, and permission parity.
-7. **Close Source**: Evaluates all **4 safety gates** before archiving (`archived: true`) with read-back verification.
-8. **Honest Usage**: Reports per-conversation (`snapshot`) or cross-chain (`usage`) transcript totals; `savings_percent` remains `null` without a comparable control run.
+3. **Prepare & Validate**: Produces a structured **9-section** packet (supporting `--track-repo` nested subrepo fingerprints and `porcelain_sha256` untracked-file checks), scans for **15 secret patterns** and placeholders, and enforces `VERIFIED` vs. `UNVERIFIED` separation.
+4. **Preflight & Dispatch**: Checks primary checkout or declared linked-worktree compatibility, creates `Handoff: <goal>`, and confirms visibility.
+5. **Bounded Wait**: Pauses source execution for up to 60s without consuming model tokens.
+6. **Atomic Handshake**: Destination replies in the user's language and runs one atomic `confirm` command to verify workspace, branch, diff, and permission parity.
+7. **Close Source**: Evaluates all **4 safety gates** before setting `archived: true` and confirms via read-back.
+8. **Usage**: Reports per-session (`snapshot`) or cross-chain (`usage`) real token totals.
 
-> **Host Integration Note**: Automated conversation creation and source archival rely on the local Antigravity `ConversationService` endpoint and `brain/<id>/.system_generated/logs/` layout. When that interface is unavailable or restricted, the plugin falls back to outputting the validated packet for manual copy while leaving the source conversation untouched.
+> **Host Integration Note**: Automated conversation creation and source archival rely on the local Antigravity `ConversationService` endpoint and `brain/<id>/.system_generated/logs/` layout. When that interface is unavailable or restricted, the plugin falls back to outputting the validated summary for manual copy while leaving the source conversation untouched.
 
 </details>
 
 <details>
 <summary><strong>Expand: CLI & Offline Diagnostics</strong></summary>
 
-The skill invokes the CLI automatically, and it can also be run directly for troubleshooting, offline audits, or CI checks (10 deterministic subcommands total; run `--help` to view all):
+The skill invokes the CLI automatically, and it can also be run directly for troubleshooting or automation (10 subcommands total; run `--help` to view all):
 
 ```bash
 PLUGIN_DIR="${HOME}/.gemini/config/plugins/context-handoff"
 CLI="${PLUGIN_DIR}/skills/context-handoff/scripts/handoff_cli.py"
 
-# Inspect real occupancy, compactions, and cumulative tokens for one transcript (read-only)
+# Inspect current occupancy, compactions, and cumulative tokens for one transcript (read-only)
 python3 "${CLI}" snapshot ~/.gemini/antigravity/brain/<conversation-id>/.system_generated/logs/transcript.jsonl
 
 # Aggregate real cumulative token usage across multiple transcripts in a handoff chain
@@ -170,7 +177,7 @@ python3 "${CLI}" usage \
 # Evaluate handoff readiness from persisted hook session state
 python3 "${CLI}" assess --from-state --conversation-id <conversation-id>
 
-# Inspect a handoff transaction's current state
+# Inspect a handoff transaction's current status
 python3 "${CLI}" status --handoff-id <handoff-id>
 ```
 
@@ -191,19 +198,19 @@ antigravity-context-handoff/
 ├── assets/
 │   └── logo.svg                        # Plugin icon
 ├── hooks/
-│   └── context_health.py               # Fail-open incremental telemetry hook
+│   └── context_health.py               # Background incremental telemetry hook
 ├── rules/
-│   └── AGENTS.md                       # Compact attention-drift self-check guard
+│   └── AGENTS.md                       # Compact session-quality self-check rule
 └── skills/context-handoff/
     ├── SKILL.md                        # Handoff orchestration protocol
     └── scripts/
         ├── handoff_core.py             # Shared constants, config & atomic JSON I/O
         ├── handoff_packet.py           # 9-section packet schema, validator & secret scanner
-        ├── handoff_workspace.py        # Workspace, git & subrepo fingerprinting
-        ├── handoff_evidence.py         # Read-only transcript accounting (snapshot / usage)
-        ├── handoff_state.py            # Transaction state machine & 4 safety gates
+        ├── handoff_workspace.py        # Workspace, git & subrepo verification
+        ├── handoff_evidence.py         # Read-only transcript usage ledger (snapshot / usage)
+        ├── handoff_state.py            # Handoff state machine & 4 archival gates
         ├── conversation_bridge.py      # ConversationService client & silent waiter
-        └── handoff_cli.py              # Unified 10-subcommand CLI entrypoint
+        └── handoff_cli.py              # Unified CLI entrypoint (10 subcommands)
 ```
 
 </details>
