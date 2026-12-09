@@ -23,11 +23,11 @@
 
 In extended coding conversations, accumulating context makes models more likely to overlook earlier constraints, re-read the same files, repeat failed attempts, or lose important details after automatic compaction.
 
-**Antigravity Context Handoff** is a zero-dependency native Antigravity plugin that tracks context occupancy and session health in the background. When the context window gets tight or quality begins to decline, it alerts you and transfers your goal, verified progress, open items, and ruled-out approaches into a clean new session. The destination session verifies workspace parity before continuing, and the original conversation is archived rather than deleted.
+**Antigravity Context Handoff** is a zero-dependency native Antigravity plugin that tracks context occupancy and session health in the background. When the context window gets tight or quality begins to decline, it alerts the agent so it can transfer your goal, verified progress, open items, and ruled-out approaches into a clean new session. The destination session verifies workspace parity before continuing; the original conversation is kept by default and, if you authorize closing it, is archived rather than deleted.
 
 ## Installation
 
-Requirements: [Antigravity](https://antigravity.google) (App, CLI, or IDE), Python 3.10+, and Linux / macOS (or WSL).
+Requirements: [Antigravity](https://antigravity.google) (App, CLI, or IDE), Python 3.10+, and Linux / macOS (or WSL; native Windows is not yet supported).
 
 **Via Antigravity CLI (Recommended)**
 
@@ -46,24 +46,24 @@ git clone https://github.com/buffmio/antigravity-context-handoff.git ~/.gemini/c
 
 ## Key Capabilities
 
-- **Background Health Monitoring**: Quietly tracks context occupancy, step count, and compaction events (`input_tokens + cache_read_tokens + output_tokens`, matching the Antigravity UI) while watching for warning signs such as repeated retries, redundant file reads, and truncated large outputs—alerting you only when action is warranted.
+- **Background Health Monitoring**: Quietly tracks context occupancy, step count, and compaction events (occupied token count uses `input_tokens + cache_read_tokens + output_tokens`, matching the Antigravity UI) while watching for warning signs such as repeated retries, redundant file reads, and truncated large outputs—triggering alerts only when intervention is warranted.
 - **Structured Session Handoff**: Instead of copying lengthy chat history, summarizes the current state into a focused handoff document that separates **verified results (`VERIFIED`)** from **unverified or open items (`UNVERIFIED`)**, preserves constraints and ruled-out paths, and blocks common secrets or unfinished placeholders.
-- **Workspace Verification & Safe Archival**: Before the new session continues work, it verifies that the directory, git branch, uncommitted changes, and untracked files match the source session (supporting primary checkouts, linked worktrees inside the workspace, and non-git directories with nested subrepos). Only after verification and user authorization is the source conversation archived—recoverable anytime and never deleted.
-- **Accurate Token Usage Reporting**: Inspect current context occupancy, compaction count, and cumulative token consumption for a single session or across a multi-hop handoff chain.
+- **Workspace Verification & Safe Archival**: Before the new session continues work, it verifies that the directory, git branch, uncommitted changes, and untracked files match the source session (supporting primary checkouts, linked worktrees inside the workspace, and non-git directories with nested subrepos). The original conversation stays intact by default; if closing is authorized after verification, it is archived (recoverable anytime) and never deleted.
+- **Token Usage Reporting**: Ask the agent in chat or run the CLI directly against transcript logs (no separate UI panel) to inspect a session's current context occupancy, compaction count, and cumulative token consumption, or combine multiple specified transcripts for total usage.
 
 ## Usage
 
-Once installed and enabled, **daily usage requires no manual commands**.
+Once installed and enabled, **daily usage requires no manual command entry**—background monitoring runs automatically.
 
 ### 1. Automatic Alerts
 
-The plugin stays silent during routine turns and intervenes only when the following conditions are met:
+The plugin stays silent during routine turns; when a threshold below is met, a background hook injects an internal notice to the agent, which surfaces it to you when action is needed:
 
 | Level | Trigger | Behavior |
 | :--- | :--- | :--- |
-| **Quality Check** | Context reaches `200,000` tokens, step count grows high, or early warning signs appear (repeated retries, redundant reads, etc.) | Prompts the agent to evaluate session health; if no issues are found, it stays silent and continues normally. |
-| **L1 Advisory** | Context occupancy reaches `70%`, or multiple warning signs appear together | Lets the agent finish the current reply, then notes context usage and suggests switching to a fresh session at the next safe checkpoint. |
-| **L2 Urgent / Post-Compaction** | Context occupancy reaches `80%`, `70%+` combined with warning signs, projected next-step growth approaches `85%`, or automatic compaction has occurred | Recommends an immediate handoff; after compaction, also instructs the agent to re-verify on-disk files rather than relying on compacted history. |
+| **Quality Check** | Context reaches `200,000` tokens, session reaches `60` steps (with `≥ 60K` tokens), or early warning signs appear (repeated retries, redundant reads, etc.) | Prompts the agent to inspect session health; if nothing is wrong, it stays silent and continues without interrupting you. |
+| **L1 Advisory** | Context occupancy reaches `70%`, or `≥ 2` warning signs appear together | Lets the agent finish the current reply, then notes context usage and suggests switching to a fresh session at the next safe checkpoint. |
+| **L2 Urgent / Post-Compaction** | Context occupancy reaches `80%`, `70%+` combined with any warning sign, current occupancy plus projected single-step growth reaches `85%`, or automatic compaction has occurred | Recommends an immediate handoff; after compaction, also instructs the agent to re-verify on-disk files rather than relying on compacted history. |
 
 ### 2. Manual Trigger
 
@@ -77,12 +77,12 @@ You can initiate an assessment, handoff, or usage report anytime via natural lan
 
 1. **Wait for a safe checkpoint**: Active file edits, builds, and tests complete before the handoff starts.
 2. **Generate and validate the summary**: Compiles the goal, constraints, verified findings (`VERIFIED`), open items (`UNVERIFIED`), and ruled-out approaches while validating required fields and blocking secrets or placeholders.
-3. **Create the new session and verify parity**: Opens a `Handoff: <goal>` conversation on the same model; the new session verifies workspace, git state, and permissions before proceeding.
-4. **Archive the source session after confirmation**: Only after destination verification and authorization is the source conversation archived. If any check fails, the source conversation remains untouched; if the local conversation service is unavailable, the validated summary is output directly for manual copy.
+3. **Create the new session and verify parity**: Opens a `Handoff: <goal>` conversation on the current model by default; the new session verifies directory path, git state, and the permissions needed to continue before proceeding.
+4. **Archive the source session only if authorized**: The source conversation stays active by default; if you have authorized closing it, archival runs only after the new session passes verification and is confirmed visible in the conversation list. If any check fails, the source conversation remains untouched; if the local conversation service is unavailable, the validated summary is output directly for manual copy.
 
 ## Privacy & Reliability
 
-- **Archive only, never delete**: Source archival requires destination verification, confirmed visibility, and explicit authorization, and remains recoverable at any time.
+- **Archive only, never delete**: The source conversation stays untouched by default; closing it requires destination verification, confirmed visibility in the conversation list, and explicit authorization, and remains recoverable at any time.
 - **No chat prose stored, never blocks turns**: Background monitoring records only token metrics, counts, and one-way short hashes—never conversation text or file paths—and steps aside automatically if any hook error occurs.
 - **Session isolation and automatic cleanup**: State is isolated per conversation, child subagent sessions are skipped so they never pollute parent metrics, and stale state files older than 30 days are pruned automatically.
 - **Zero third-party dependencies**: Implemented entirely with the Python 3.10+ standard library.
@@ -117,11 +117,11 @@ To configure custom model windows or adjust thresholds, create `config.json` in 
 | `context_windows` | Map of model name to context window size (positive integer tokens) | Case-insensitive exact or longest-prefix match |
 | `quality_check_tokens` | One-shot quality check threshold by token count | Default `200000`; set to `0` or `null` to disable |
 | `quality_check_steps` | One-shot quality check threshold by step count | Default `60` steps (requires `≥ 60K` tokens); set to `0` or `null` to disable |
-| `l1_ratio` | L1 advisory threshold | Default `0.70`; must satisfy `0 < l1_ratio < l2_ratio <= burst_l2_ratio <= 1.0` |
-| `l2_ratio` | L2 urgent alert threshold | Default `0.80`; invalid values fall back to defaults |
-| `burst_l2_ratio` | Early alert threshold for large upcoming outputs | Default `0.85`; triggers when `used + max(recent_max_delta, pending_est)` reaches this ratio |
+| `l1_ratio` | L1 advisory threshold | Default `0.70`; all three ratios must satisfy `0 < l1_ratio < l2_ratio <= burst_l2_ratio <= 1.0`, otherwise defaults are used |
+| `l2_ratio` | L2 urgent alert threshold | Default `0.80`; validated together with `l1_ratio` and `burst_l2_ratio` |
+| `burst_l2_ratio` | Early alert threshold for sudden single-step growth | Default `0.85`; triggers when `used + max(recent_max_delta, pending_est)` reaches this ratio |
 
-> If `AGY_CLI_AUTO_COMPACT_OVERRIDE` is set (integer, `K`/`M`, or `%`), the plugin honors it directly without capping it to built-in defaults.
+> If `AGY_CLI_AUTO_COMPACT_OVERRIDE` is set (integer, `K`/`M`, or `%`, where `%` scales the resolved model window and absolute values set the window directly), the plugin honors it directly without capping it to built-in defaults.
 
 ---
 
@@ -151,7 +151,7 @@ In parallel, [rules/AGENTS.md](rules/AGENTS.md) remains silent on routine turns 
 5. **Bounded Wait**: Pauses source execution for up to 60s without consuming model tokens.
 6. **Atomic Handshake**: Destination replies in the user's language and runs one atomic `confirm` command to verify workspace, branch, diff, and permission parity.
 7. **Close Source**: Evaluates all **4 safety gates** before setting `archived: true` and confirms via read-back.
-8. **Usage**: Reports per-session (`snapshot`) or cross-chain (`usage`) real token totals.
+8. **Usage**: Inspects a single transcript with `snapshot` or combines multiple specified transcripts with `usage` to report token totals.
 
 > **Host Integration Note**: Automated conversation creation and source archival rely on the local Antigravity `ConversationService` endpoint and `brain/<id>/.system_generated/logs/` layout. When that interface is unavailable or restricted, the plugin falls back to outputting the validated summary for manual copy while leaving the source conversation untouched.
 
@@ -169,7 +169,7 @@ CLI="${PLUGIN_DIR}/skills/context-handoff/scripts/handoff_cli.py"
 # Inspect current occupancy, compactions, and cumulative tokens for one transcript (read-only)
 python3 "${CLI}" snapshot ~/.gemini/antigravity/brain/<conversation-id>/.system_generated/logs/transcript.jsonl
 
-# Aggregate real cumulative token usage across multiple transcripts in a handoff chain
+# Combine cumulative token usage across multiple specified transcripts
 python3 "${CLI}" usage \
   ~/.gemini/antigravity/brain/<source-id>/.system_generated/logs/transcript.jsonl \
   ~/.gemini/antigravity/brain/<dest-id>/.system_generated/logs/transcript.jsonl
