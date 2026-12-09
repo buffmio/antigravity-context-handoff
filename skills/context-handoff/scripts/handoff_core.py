@@ -22,13 +22,8 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
 ACCOUNTING_BASIS = "antigravity.transcript.planner_response.v1"
 
 MODEL_CONTEXT_WINDOWS: tuple[tuple[str, int], ...] = (
-    ("gemini-4-neon", 512_000),
-    ("gemini-4-carbon", 512_000),
-    ("gemini-4-hydrogen", 512_000),
-    ("gemini-", 256_000),
-    ("claude-", 200_000),
-    ("gpt-5", 256_000),
-    ("gpt-6", 256_000),
+    ("gemini", 512_000),
+    ("claude", 840_000),
 )
 
 DEFAULT_L1_RATIO = 0.70

@@ -91,11 +91,10 @@ git clone https://github.com/buffmio/antigravity-context-handoff.git ~/.gemini/c
 
 默认配置已覆盖常见模型，**常规场景无需额外配置**。
 
-内置模型的压缩前安全窗口预算（按模型名前缀匹配，可在配置中覆盖）：
-- **Gemini 4 Neon / Carbon / Hydrogen**：`512,000` tokens
-- **其他 Gemini、GPT-5 / GPT-6**：`256,000` tokens
-- **Claude**：`200,000` tokens
-- **未识别模型**：不计算占用百分比，但仍保留压缩与异常信号提醒
+内置模型的默认上下文窗口（按模型名前缀匹配，可在配置中覆盖）：
+- **Gemini 系列**（Gemini 4 Neon / Carbon / Hydrogen 等）：`512,000` tokens
+- **Claude 系列**（Claude Opus 5.5 / Sonnet 5.5 等）：`840,000` tokens
+- **未识别模型**：不计算占用百分比，但仍保留压缩与异常信号提醒（可在 `config.json` 中自行指定窗口大小）
 
 如需自定义模型窗口或调整提醒阈值，可在插件数据目录创建 `config.json`（默认路径 `~/.gemini/antigravity/plugin_data/context-handoff/config.json`，CLI / IDE 端分别对应 `antigravity-cli` / `antigravity-ide` 目录）：
 

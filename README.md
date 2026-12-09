@@ -91,11 +91,10 @@ You can initiate an assessment, handoff, or usage report anytime via natural lan
 
 The default settings cover common models out of the box—**most setups require no configuration**.
 
-Built-in pre-compaction context budgets (matched by longest model-name prefix; override in config anytime):
-- **Gemini 4 Neon / Carbon / Hydrogen**: `512,000` tokens
-- **Other Gemini, GPT-5 / GPT-6**: `256,000` tokens
-- **Claude**: `200,000` tokens
-- **Unrecognized models**: Percentage calculation is skipped, while compaction and warning-signal alerts remain active
+Built-in default context windows (matched by model-name prefix; override in config anytime):
+- **Gemini** (Gemini 4 Neon / Carbon / Hydrogen, etc.): `512,000` tokens
+- **Claude** (Claude Opus 5.5 / Sonnet 5.5, etc.): `840,000` tokens
+- **Unrecognized models**: Percentage calculation is skipped while compaction and warning-signal alerts remain active (add custom model windows in `config.json`)
 
 To configure custom model windows or adjust thresholds, create `config.json` in the plugin data directory (default `~/.gemini/antigravity/plugin_data/context-handoff/config.json`; CLI and IDE builds use `antigravity-cli` / `antigravity-ide`):
 
