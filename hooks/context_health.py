@@ -1109,18 +1109,37 @@ def _format_system_message(
     if len(sys_text) > MAX_SYSTEM_MESSAGE_CHARS:
         sys_text = f"{header}: {_build_metrics(compact_signals=True)}. {guidance}"
     if len(sys_text) > MAX_SYSTEM_MESSAGE_CHARS and essential_cmd:
-        compact_guidance = f"ACTION: Run `{essential_cmd}`."
-        sys_text = f"{header}: {_build_metrics(compact_signals=True)}. {compact_guidance}"
-        if len(sys_text) > MAX_SYSTEM_MESSAGE_CHARS:
+        compact_guidance = (
+            f"ACTION: Run `{essential_cmd}` and notify the user in plain natural language "
+            "(no internal codes like L1/L2)."
+        )
+        bare_guidance = f"ACTION: Run `{essential_cmd}`."
+        for candidate_guidance in (compact_guidance, bare_guidance):
+            for core_only in (False, True):
+                candidate = (
+                    f"{header}: {_build_metrics(compact_signals=True, core_only=core_only)}. "
+                    f"{candidate_guidance}"
+                )
+                if len(candidate) <= MAX_SYSTEM_MESSAGE_CHARS:
+                    sys_text = candidate
+                    break
+            if len(sys_text) <= MAX_SYSTEM_MESSAGE_CHARS:
+                break
+        else:
             sys_text = (
                 f"{header}: {_build_metrics(compact_signals=True, core_only=True)}. "
-                f"{compact_guidance}"
+                f"{bare_guidance}"
             )
     if len(sys_text) > MAX_SYSTEM_MESSAGE_CHARS:
         sys_text = sys_text[: MAX_SYSTEM_MESSAGE_CHARS - 3] + "..."
 
     # Emit plain systemMessage without nested `metadata` to avoid silent drop by Antigravity hook parser.
     return {"injectSteps": [{"systemMessage": {"systemMessage": sys_text}}]}
+
+
+_NO_INTERNAL_CODES_HINT = (
+    "(never quote internal codes like L1/L2, signal names, or metric keys)"
+)
 
 
 def _build_notification(
@@ -1139,28 +1158,31 @@ def _build_notification(
         essential_cmd = assess_cmd
         guidance = (
             "Lossy compaction occurred; earlier raw details may be lost. "
-            "ACTION: Warn the user in their reply language, verify on-disk state, mark unverified "
+            "ACTION: Warn the user in plain natural language in their reply language "
+            f"{_NO_INTERNAL_CODES_HINT}, verify on-disk state, mark unverified "
             f"recollections as UNVERIFIED, run `{assess_cmd}`, and offer a handoff now."
         )
     elif level >= 2:
         essential_cmd = assess_cmd
         guidance = (
             "Approaching lossy compaction cliff. "
-            "ACTION: Warn the user in their reply language with current usage, finish only the "
-            f"minimal safe step, run `{assess_cmd}`, and ask whether to hand off now "
-            "(or proceed if standing authorization exists)."
+            "ACTION: Warn the user in plain natural language in their reply language with current usage "
+            f"{_NO_INTERNAL_CODES_HINT}, finish only the minimal safe step, run `{assess_cmd}`, "
+            "and ask whether to hand off now (or proceed if standing authorization exists)."
         )
     elif level == 1 and reason == "objective_degradation_l1":
         essential_cmd = assess_cmd
         guidance = (
             "Multiple objective context-pollution or drift signals detected. "
-            f"ACTION: Run `{assess_cmd}` and offer a clean context-handoff at the next safe boundary."
+            f"ACTION: Run `{assess_cmd}`, then briefly offer a clean context-handoff at the next safe boundary "
+            f"in plain natural language in the user's reply language {_NO_INTERNAL_CODES_HINT}."
         )
     else:
         guidance = (
             "Approaching pre-compaction handoff zone. "
-            "ACTION: Answer normally, then add one concise sentence noting context usage and "
-            "offering a lossless context-handoff at the next safe boundary."
+            "ACTION: Answer normally, then add one concise sentence in plain natural language "
+            "in the user's reply language noting context usage and offering a lossless context-handoff "
+            f"at the next safe boundary {_NO_INTERNAL_CODES_HINT}."
         )
 
     header = (
@@ -1192,13 +1214,15 @@ def _build_quality_check_notification(
             "ACTION: Silently check for stale exploration noise, phase transition, or drift "
             "(repeating failures, forgetting constraints, conflating VERIFIED/UNVERIFIED). "
             "If clean, stay silent. Otherwise run "
-            f"`{qc_cmd}` and offer a clean context-handoff."
+            f"`{qc_cmd}` and offer a clean context-handoff in plain natural language "
+            f"{_NO_INTERNAL_CODES_HINT}."
         )
     else:
         guidance = (
             "Objective context-health check triggered. "
             "ACTION: Inspect for pollution/drift; if clean, continue normally. Otherwise run "
-            f"`{qc_cmd}` and offer a clean context-handoff."
+            f"`{qc_cmd}` and offer a clean context-handoff in plain natural language "
+            f"{_NO_INTERNAL_CODES_HINT}."
         )
     detail_part = f", {qc_detail}" if qc_detail else ""
     header = (

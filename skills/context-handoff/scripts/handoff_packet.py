@@ -151,7 +151,7 @@ TEMPLATE = """# Context Handoff Packet
 - Locale or time zone: [FILL: explicit locale or time zone, e.g. UTC]
 
 ## Constraints
-[FILL: constraints, invariants, authorization scope, and boundaries]
+[FILL: constraints & boundaries, locked-in design decisions with rationale, and key run/test commands or environment limits]
 
 ## Workspace
 - Path: [FILL: absolute workspace path]
@@ -162,16 +162,16 @@ TEMPLATE = """# Context Handoff Packet
 - Working state: [FILL: clean/dirty summary and diff hash when applicable]
 
 ## Verified
-- [FILL: VERIFIED — items verified with exact checks]
+- [FILL: VERIFIED — verified facts with exact commands/results, plus confirmed key files/symbols (active code map)]
 
 ## Unverified & Open
-- [FILL: UNVERIFIED — open or unverified items]
+- [FILL: UNVERIFIED — pending user decisions, unrun checks with blockers, and remaining risks]
 
 ## Discarded Approaches
-- [FILL: failed or discarded approaches]
+- [FILL: failed or discarded approaches with brief rationale so the destination does not retry them]
 
 ## Next Action & Sentinel
-- [FILL: concrete immediate next action and destination sentinel checks]
+- [FILL: smallest sentinel check to verify workspace state, followed by the exact immediate next step]
 
 ## Handoff State
 - Source archival: [FILL: authorized | not-authorized]
@@ -694,17 +694,31 @@ def hydrate_packet_template(
     if ws_info.get("dirty_summary"):
         extra_ws_lines.append(f"- Dirty summary: {ws_info['dirty_summary']}")
     tracked_repos = ws_info.get("tracked_repos")
+    has_dirty_tracked_repo = False
     if isinstance(tracked_repos, list) and tracked_repos:
         formatted = []
         for item in tracked_repos:
             if not isinstance(item, dict):
                 continue
+            if item.get("dirty") or item.get("dirty_summary"):
+                has_dirty_tracked_repo = True
             head_short = (str(item.get("head"))[:7]) if item.get("head") else "unborn"
             formatted.append(
                 f"{item.get('path')} ({item.get('branch') or 'detached'} @ {head_short}, {item.get('status_summary') or 'unknown'})"
             )
         if formatted:
             extra_ws_lines.append(f"- Tracked subrepos: {'; '.join(formatted)}")
+
+    is_dirty_ws = bool(
+        ws_info.get("dirty")
+        or ws_info.get("dirty_summary")
+        or has_dirty_tracked_repo
+    )
+    if is_dirty_ws:
+        extra_ws_lines.append(
+            "- Uncommitted intent & code map: "
+            "[FILL: intent of uncommitted edits and active files/symbols]"
+        )
 
     extra_hdr_lines: list[str] = []
     if parent_handoff_id and parent_handoff_id.strip():

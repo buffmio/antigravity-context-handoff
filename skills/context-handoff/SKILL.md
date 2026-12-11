@@ -25,7 +25,7 @@ On `CONTEXT HANDOFF HEALTH CHECK`, `CONTEXT HANDOFF QUALITY CHECK`, observed att
 ```bash
 python3 "$CLI" assess --from-state --conversation-id <id> [--data-dir <dir>] [--degradation-signals <n>] [--requested | --standing-authorization] [--unsafe <reason>]
 ```
-`assess --from-state` fuses Hook objective signals (`long_trajectory`, `tool_thrashing`, `redundant_reads`, `output_noise_pressure`, `rewind_churn`, `soft_trim_loss`) via `max(reported, auto)` and upgrades `L1 + >=1` signal to handoff (`l1_degradation_l2` also escalates Hook `L1 + >=1` objective signal to L2). Only proceed when ready and safe.
+`assess --from-state` fuses Hook objective signals (`long_trajectory`, `tool_thrashing`, `redundant_reads`, `output_noise_pressure`, `rewind_churn`, `soft_trim_loss`) via `max(reported, auto)` and upgrades `L1 + >=1` signal to handoff (`l1_degradation_l2` also escalates Hook `L1 + >=1` objective signal to L2). When notifying the user, explain context pressure in plain natural language in their reply language—never quote internal codes (e.g. `L1`/`L2`, signal names, or metric keys like `planner_steps`). Only proceed when ready and safe.
 
 ### 2. Reach a Safe Checkpoint
 Never interrupt active file edits, tests, builds, or uploads. Finish or cleanly pause the current step before preparing the packet.
@@ -35,7 +35,7 @@ Generate a hydrated 9-section skeleton and exclusive out-of-repo backup, or vali
 ```bash
 python3 "$CLI" prepare --workspace-root <root> [--cwd <dir>] [--portable-projectless] [--track-repo <subrepo>] [--chain-id <id> --parent-handoff-id <id> --chain-hop <n>] --source-id <id> --project-id <project> [--transcript <transcript.jsonl>] --goal "<goal>" --reply-language "<lang>" --locale "<tz>" [--archival-authorized] [--from-file <draft.md>]
 ```
-Pass `--portable-projectless` for non-Git directories (with `--track-repo <subrepo>` to fingerprint nested Git repos, or `--cwd <git-subdir>` for a Git subdirectory). Fill all 9 sections without placeholders or secrets (max 12,000 chars); for mid-flight code work, include a brief active Code Map (key files/symbols), dirty-diff semantics, and key design rationale, and compress settled milestones on multi-hop chains. Then validate:
+Pass `--portable-projectless` for non-Git directories (with `--track-repo <subrepo>` to fingerprint nested Git repos, or `--cwd <git-subdir>` for a Git subdirectory). Fill all 9 sections without placeholders or secrets (max 12,000 chars): put locked-in design decisions (with rationale), key run/test commands, and environment limits in `Constraints`; exact verified checks and confirmed key files/symbols (active Code Map) in `Verified`; pending decisions, unrun checks, and risks in `Unverified & Open`; discarded options with brief rationale in `Discarded Approaches`; and when dirty, fill the auto-inserted `Uncommitted intent & code map` field in `Workspace`. Compress settled milestones on multi-hop chains. Then validate:
 ```bash
 python3 "$CLI" validate <packet-path>
 ```

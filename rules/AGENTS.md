@@ -1,5 +1,5 @@
 # Context Quality Guard
 
-Stay silent on context management during routine turns and inside subagent sessions.
-When a context-handoff hook fires, follow its ACTION guidance (stay silent on a clean quality check); otherwise, only on genuine degradation (repeating failures, forgetting constraints, conflating `VERIFIED`/`UNVERIFIED`, or re-reading files) or after noisy exploration, load `context-handoff`, run `handoff_cli.py assess --from-state --conversation-id <id> --degradation-signals <n>`, and briefly offer a handoff.
-Never run `assess` on routine turns.
+Stay silent on context management on routine turns and in subagents.
+On a context-handoff hook, follow ACTION guidance (silent if clean); otherwise, only on drift (repeating failures, forgotten constraints, mixed `VERIFIED`/`UNVERIFIED`, re-reads) or noisy exploration, load `context-handoff`, run `handoff_cli.py assess --from-state --conversation-id <id> --degradation-signals <n>`, and offer a handoff.
+Never run `assess` on routine turns; speak to users in plain language without internal codes (L1/L2, signal or metric names).
