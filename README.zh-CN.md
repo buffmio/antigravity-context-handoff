@@ -107,7 +107,8 @@ git clone https://github.com/buffmio/antigravity-context-handoff.git ~/.gemini/c
   "quality_check_steps": 60,
   "l1_ratio": 0.70,
   "l2_ratio": 0.80,
-  "burst_l2_ratio": 0.85
+  "burst_l2_ratio": 0.85,
+  "handoff_retention_days": 30
 }
 ```
 
@@ -119,6 +120,7 @@ git clone https://github.com/buffmio/antigravity-context-handoff.git ~/.gemini/c
 | `l1_ratio` | L1 建议交接比例 | 默认 `0.70`；三项比例须满足 `0 < l1_ratio < l2_ratio <= burst_l2_ratio <= 1.0`，无效时统一回退默认值 |
 | `l2_ratio` | L2 紧急提醒比例 | 默认 `0.80`；同上校验规则 |
 | `burst_l2_ratio` | 单步突增前瞻预警比例 | 默认 `0.85`；按 `当前占用 + max(近期最大单步增幅, 待发送估算)` 计算，达到该比例时提前预警 |
+| `handoff_retention_days` | `SessionStart` 自动清理过期交接记录与交接包备份的保留天数 | 默认 `30` 天（进行中的 `DISPATCHED`/`VISIBLE`/`VERIFIED` 事务永不清理）；设为 `0` 或 `null` 可关闭 |
 
 > 若环境中设置了 `AGY_CLI_AUTO_COMPACT_OVERRIDE`（支持正整数、`K`/`M` 或 `%`；其中 `%` 按当前模型窗口换算，绝对数值直接作为有效窗口），插件会直接按该配置生效，不会被内置默认值覆盖。
 

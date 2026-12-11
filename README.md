@@ -107,7 +107,8 @@ To configure custom model windows or adjust thresholds, create `config.json` in 
   "quality_check_steps": 60,
   "l1_ratio": 0.70,
   "l2_ratio": 0.80,
-  "burst_l2_ratio": 0.85
+  "burst_l2_ratio": 0.85,
+  "handoff_retention_days": 30
 }
 ```
 
@@ -119,6 +120,7 @@ To configure custom model windows or adjust thresholds, create `config.json` in 
 | `l1_ratio` | L1 advisory threshold | Default `0.70`; all three ratios must satisfy `0 < l1_ratio < l2_ratio <= burst_l2_ratio <= 1.0`, otherwise defaults are used |
 | `l2_ratio` | L2 urgent alert threshold | Default `0.80`; validated together with `l1_ratio` and `burst_l2_ratio` |
 | `burst_l2_ratio` | Early alert threshold for sudden single-step growth | Default `0.85`; triggers when `used + max(recent_max_delta, pending_est)` reaches this ratio |
+| `handoff_retention_days` | Automatic retention period (in days) for completed/abandoned handoff records and backup packets pruned on `SessionStart` | Default `30` days (active `DISPATCHED`/`VISIBLE`/`VERIFIED` transactions are never pruned); set to `0` or `null` to disable |
 
 > If `AGY_CLI_AUTO_COMPACT_OVERRIDE` is set (integer, `K`/`M`, or `%`, where `%` scales the resolved model window and absolute values set the window directly), the plugin honors it directly without capping it to built-in defaults.
 

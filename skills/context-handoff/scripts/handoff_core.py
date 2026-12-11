@@ -31,6 +31,7 @@ DEFAULT_L2_RATIO = 0.80
 DEFAULT_BURST_L2_RATIO = 0.85
 DEFAULT_QUALITY_CHECK_TOKENS = 200_000
 DEFAULT_QUALITY_CHECK_STEPS = 60
+DEFAULT_HANDOFF_RETENTION_DAYS = 30
 
 COMPACTION_MIN_PREV_TOKENS = 50_000
 COMPACTION_DROP_RATIO = 0.65
@@ -586,6 +587,23 @@ def resolve_quality_check_steps(
     if type(raw) is int and raw > 0:
         return raw
     return DEFAULT_QUALITY_CHECK_STEPS
+
+
+def resolve_handoff_retention_days(
+    data_dir: Path | None = None,
+    *,
+    cfg: dict[str, Any] | None = None,
+) -> int | None:
+    """Return retention period in days for expired handoffs/backups (None disables pruning)."""
+    config = cfg if cfg is not None else load_plugin_config(data_dir)
+    if not isinstance(config, dict) or "handoff_retention_days" not in config:
+        return DEFAULT_HANDOFF_RETENTION_DAYS
+    raw = config.get("handoff_retention_days")
+    if raw is None or raw is False or (type(raw) is int and raw == 0):
+        return None
+    if type(raw) is int and raw > 0:
+        return raw
+    return DEFAULT_HANDOFF_RETENTION_DAYS
 
 
 def _strip_provider_prefix(model_lower: str) -> str:
