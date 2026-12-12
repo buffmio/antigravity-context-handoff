@@ -2984,8 +2984,14 @@ class TestHandoffCli(unittest.TestCase):
             self.assertIn("Invalid source_id", e_bad_src)
 
             custom_pkt = root / "custom_backup_packet.md"
+            subrepo_head = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=str(subrepo), check=True, capture_output=True, text=True
+            ).stdout.strip()
             custom_pkt.write_text(
-                _make_valid_packet(extra_body=f"See {custom_pkt.resolve()}"),
+                _make_valid_packet(path=str(subrepo), extra_body=f"See {custom_pkt.resolve()}").replace(
+                    "- Branch & HEAD: main @ 1e94575",
+                    f"- Branch & HEAD: main @ {subrepo_head}",
+                ),
                 encoding="utf-8",
             )
             c_b_leak, _, e_b_leak = _run_cli(

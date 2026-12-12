@@ -71,8 +71,21 @@ def _make_full_valid_packet(
     project_id: str = "proj-audit",
     archival: str = "not-authorized",
     cwd: str = "/tmp/repo",
-    branch_head: str = "main @ abc1234",
+    branch_head: str | None = None,
 ) -> str:
+    if branch_head is None:
+        cwd_p = Path(cwd)
+        if (cwd_p / ".git").exists():
+            res = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=str(cwd_p),
+                capture_output=True,
+                text=True,
+            )
+            head_sha = res.stdout.strip() if res.returncode == 0 and res.stdout.strip() else "abc1234"
+            branch_head = f"main @ {head_sha}"
+        else:
+            branch_head = "main @ abc1234"
     return f"""# Context Handoff Packet
 
 - Created: 2026-12-12T00:00:00Z

@@ -617,7 +617,7 @@ _BRANCH_HEAD_RE = re.compile(
 _DIFF_HASH_RE = re.compile(r"\bdiff_sha256=([0-9a-fA-F]{7,64})\b")
 _PORCELAIN_HASH_RE = re.compile(r"\bporcelain_sha256=([0-9a-fA-F]{7,64})\b")
 _TRACKED_SUBREPO_RE = re.compile(
-    r"^(.+?)\s*\((.+?)\s*@\s*([0-9a-fA-F]{7,40}|unborn(?:-HEAD)?),\s*([^)]+)\)$"
+    r"^(.+?)\s*\(([^@]+?)\s*@\s*([0-9a-fA-F]{7,40}|unborn(?:-HEAD)?),\s*(.+)\)$"
 )
 
 
@@ -757,6 +757,14 @@ def verify_packet_workspace_against_live(
             if live_tr is None:
                 mismatches.append(f"tracked subrepo {tr_path_raw!r} not present in live tracked_repos")
                 continue
+            live_tr_branch = str(live_tr.get("branch") or "detached").strip()
+            detached_names = {"detached", "head"}
+            if tr_branch != live_tr_branch and not (
+                tr_branch.lower() in detached_names and live_tr_branch.lower() in detached_names
+            ):
+                mismatches.append(
+                    f"tracked subrepo {tr_path_raw!r} branch mismatch: packet={tr_branch!r}, live={live_tr_branch!r}"
+                )
             live_tr_head = str(live_tr.get("head") or "unborn").strip()
             if tr_head.startswith("unborn"):
                 if not live_tr_head.startswith("unborn"):

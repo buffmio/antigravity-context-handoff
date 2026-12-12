@@ -229,6 +229,23 @@ def _create_exclusive_managed_snapshot(
     raise OSError(f"Failed to allocate unique snapshot path for handoff_id={handoff_id!r}")
 
 
+def _check_reserved_output_path(backup_path: Path, data_dir: Path) -> str | None:
+    """Reject --output targets that collide with internal managed directories or metadata files."""
+    name = backup_path.name
+    if name == ".prune_cursor" or name.endswith(".lock") or (name.startswith(".") and name.endswith(".tmp")):
+        return f"Output path {backup_path} collides with a reserved internal filename ({name!r})"
+    try:
+        res_data = data_dir.expanduser().resolve()
+        res_out = backup_path.expanduser().resolve()
+    except OSError:
+        res_data = data_dir
+        res_out = backup_path
+    for internal_dir in ("handoffs", "sessions"):
+        if res_out.is_relative_to(res_data / internal_dir):
+            return f"Output path {backup_path} must not target internal directory {internal_dir}/"
+    return None
+
+
 def _check_backup_outside_repos(backup_path: Path, ws_info: dict[str, Any]) -> str | None:
     guarded_repo_roots: list[Path] = []
     if ws_info.get("repo_root") is not None:
@@ -573,7 +590,10 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
         chain_hop = (parent_hop + 1) if (type(parent_hop) is int and parent_hop >= 1) else 2
 
     handoff_id = _clean_opt(args.handoff_id) or _clean_opt(file_header.get("handoff id")) or f"hoff-{uuid.uuid4().hex[:12]}"
-    source_id = _clean_opt(args.source_id) or _clean_opt(file_header.get("source conversation")) or _clean_opt(os.environ.get("ANTIGRAVITY_CONVERSATION_ID", ""))
+    explicit_source_id = _clean_opt(args.source_id)
+    header_source_id = _clean_opt(file_header.get("source conversation"))
+    env_source_id = _clean_opt(os.environ.get("ANTIGRAVITY_CONVERSATION_ID", ""))
+    source_id = explicit_source_id or header_source_id or env_source_id
     project_id = _clean_opt(args.project_id) or _clean_opt(file_header.get("source project")) or _clean_opt(os.environ.get("ANTIGRAVITY_PROJECT_ID", ""))
     chain_id = (
         _clean_opt(args.chain_id)
@@ -595,6 +615,17 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
         return _error(
             "prepare",
             "--archival-authorized requires a known --source-id (or ANTIGRAVITY_CONVERSATION_ID)",
+        )
+    if (
+        archival_authorized
+        and explicit_source_id is None
+        and env_source_id is not None
+        and source_id != env_source_id
+    ):
+        return _error(
+            "prepare",
+            f"Refusing implicit --archival-authorized for packet source {source_id!r} while "
+            f"current conversation is {env_source_id!r}; pass explicit --source-id {source_id!r} to confirm",
         )
 
     ws_roots = [Path(r) for r in args.workspace_root] if args.workspace_root else None
@@ -619,6 +650,11 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
                 extra={"mismatches": ws_body_mismatches},
             )
     backup_path = Path(args.output).expanduser().resolve() if args.output else (data_dir / "backups" / f"{handoff_id}.md").resolve()
+
+    if args.output:
+        reserved_err = _check_reserved_output_path(backup_path, data_dir)
+        if reserved_err:
+            return _error("prepare", reserved_err)
 
     repo_guard_err = _check_backup_outside_repos(backup_path, ws_info)
     if repo_guard_err:
@@ -871,6 +907,23 @@ def _allocate_new_destination(
                     "mismatches": ws_drift,
                 },
             )
+
+    pkt_ws_mismatches = verify_packet_workspace_against_live(
+        val_res["sections"],
+        ws_info,
+        portable=portable,
+    )
+    if pkt_ws_mismatches:
+        return _error(
+            "dispatch",
+            f"Packet Workspace section does not match live workspace: "
+            f"{'; '.join(pkt_ws_mismatches)}. Refresh Workspace fields before dispatching.",
+            extra={
+                "handoff_id": handoff_id,
+                "lifecycle_state": state.get("lifecycle_state", "PREPARED"),
+                "mismatches": pkt_ws_mismatches,
+            },
+        )
 
     base_meta = {
         "handoff_id": handoff_id, "chain_id": chain_id, "source_id": source_id,
@@ -1133,7 +1186,9 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
                 extra={"handoff_id": handoff_id, "lifecycle_state": existing_lifecycle},
             )
 
-    source_id = _clean_opt(args.source_id) or _clean_opt(state.get("source_id")) or _clean_opt(header.get("source conversation")) or _clean_opt(os.environ.get("ANTIGRAVITY_CONVERSATION_ID", ""))
+    explicit_source_id = _clean_opt(args.source_id)
+    env_source_id = _clean_opt(os.environ.get("ANTIGRAVITY_CONVERSATION_ID", ""))
+    source_id = explicit_source_id or _clean_opt(state.get("source_id")) or _clean_opt(header.get("source conversation")) or env_source_id
     chain_id = _clean_opt(args.chain_id) or _clean_opt(state.get("chain_id")) or _clean_opt(header.get("chain id")) or f"chain-{uuid.uuid4().hex[:10]}"
     project_id = _clean_opt(args.project_id) or _clean_opt(state.get("project_id")) or _clean_opt(header.get("source project")) or _clean_opt(os.environ.get("ANTIGRAVITY_PROJECT_ID", ""))
     try:
@@ -1147,6 +1202,17 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         return _error(
             "dispatch",
             "--archival-authorized requires a known --source-id (or ANTIGRAVITY_CONVERSATION_ID)",
+        )
+    if (
+        args.archival_authorized
+        and explicit_source_id is None
+        and env_source_id is not None
+        and source_id != env_source_id
+    ):
+        return _error(
+            "dispatch",
+            f"Refusing implicit --archival-authorized for source {source_id!r} while "
+            f"current conversation is {env_source_id!r}; pass explicit --source-id {source_id!r} to confirm",
         )
 
     if reconcile_uncertain:
@@ -1528,7 +1594,7 @@ def _cmd_close_source(args: argparse.Namespace) -> int:
                     lease_token=lease_token,
                 )
             except (ValueError, OSError) as exc:
-                if not already_archived and lease_token is not None:
+                if (not already_archived and lease_token is not None) or already_archived:
                     try:
                         rec_state = record_remote_archival_reconciliation(state_path, error=str(exc))
                         _emit({
@@ -1560,6 +1626,40 @@ def _cmd_close_source(args: argparse.Namespace) -> int:
 
     if state.get("lifecycle_state") == "ARCHIVED" and closure_obj.get("archived_confirmed") is True:
         return _emit_archived(already_archived=True, persist=False)
+
+    if closure_obj.get("remote_archived_confirmed") is True:
+        _emit({
+            "command": "close-source", "handoff_id": handoff_id,
+            "source_id": source_id or None, "destination_id": dest_id or None,
+            "archived_confirmed": False,
+            "remote_archived_confirmed": True,
+            "decision": "remote-archived-reconciliation-required",
+            "status_marker": None,
+            "lifecycle_state": state.get("lifecycle_state"),
+            "error": closure_obj.get("reconciliation_error") or closure_obj.get("error"),
+        })
+        return 1
+
+    def _emit_unknown(err_detail: str, *, lifecycle_val: str | None = None) -> int:
+        _emit({
+            "command": "close-source", "handoff_id": handoff_id,
+            "source_id": source_id or None, "destination_id": dest_id or None,
+            "archived_confirmed": False,
+            "decision": "source-archival-outcome-unknown",
+            "status_marker": None,
+            "archival_outcome_unknown": err_detail,
+            "lifecycle_state": lifecycle_val or state.get("lifecycle_state"),
+            "blockers": [err_detail],
+            "error": err_detail,
+            "manual_fallback_required": True,
+            "manual_fallback_instructions": (
+                f"Remote archival outcome for source conversation {source_id!r} is unknown ({err_detail}). "
+                "Inspect the source conversation state before retrying or taking manual action."
+            ),
+        })
+        return 1
+
+    prior_unknown = _clean_opt(closure_obj.get("archival_outcome_unknown"))
 
     clean_unsafe = _clean_unsafe_reasons(args.unsafe)
     handshake_ok, pre_blockers, auth_blockers = evaluate_closure_gates(
@@ -1599,7 +1699,7 @@ def _cmd_close_source(args: argparse.Namespace) -> int:
     client = _optional_client(args)
     api_probe_error: str | None = None
     probe_annotations: dict[str, Any] | None = None
-    if not pre_blockers and not auth_blockers and client is not None:
+    if (prior_unknown or (not pre_blockers and not auth_blockers)) and client is not None and source_id:
         try:
             annotations = client.get_conversation(source_id).get("annotations")
             if isinstance(annotations, dict):
@@ -1608,6 +1708,17 @@ def _cmd_close_source(args: argparse.Namespace) -> int:
                     return _emit_archived(already_archived=True)
         except (PermissionDeniedError, ConversationServiceError, ValueError) as exc:
             api_probe_error = str(exc)
+
+    if prior_unknown and (client is None or api_probe_error is not None or probe_annotations is None):
+        detail = api_probe_error or prior_unknown
+        try:
+            updated = record_archive_blocked(
+                state_path, handshake_ok=handshake_ok, blockers=[detail], error=detail
+            )
+            lc_val = updated.get("lifecycle_state")
+        except (ValueError, OSError):
+            lc_val = state.get("lifecycle_state")
+        return _emit_unknown(detail, lifecycle_val=lc_val)
 
     blockers = list(pre_blockers) + list(auth_blockers)
     if not pre_blockers and not auth_blockers:
@@ -1646,6 +1757,8 @@ def _cmd_close_source(args: argparse.Namespace) -> int:
     assert client is not None
     err_msg: str | None = None
     confirmed = False
+    proven_still_active = False
+    outcome_unknown = False
     try:
         if hasattr(client, "_call") and probe_annotations is not None:
             client.archive_conversation(source_id, preserve_annotations=probe_annotations)
@@ -1653,17 +1766,41 @@ def _cmd_close_source(args: argparse.Namespace) -> int:
             client.archive_conversation(source_id)
         for attempt in range(2):
             annotations = client.get_conversation(source_id).get("annotations")
-            confirmed = isinstance(annotations, dict) and annotations.get("archived") is True
-            if confirmed or attempt == 1:
+            if isinstance(annotations, dict):
+                if annotations.get("archived") is True:
+                    confirmed = True
+                    break
+                if annotations.get("archived") is False:
+                    proven_still_active = True
+            if attempt == 1:
                 break
         if not confirmed:
             err_msg = "GetConversation read-back did not confirm annotations.archived == true"
-    except (PermissionDeniedError, ConversationServiceError, ValueError) as exc:
+            outcome_unknown = not proven_still_active
+    except PermissionDeniedError as exc:
         err_msg = str(exc)
+        outcome_unknown = False
+    except ConversationServiceError as exc:
+        err_msg = str(exc)
+        outcome_unknown = bool(getattr(exc, "uncertain", True))
+    except ValueError as exc:
+        err_msg = str(exc)
+        outcome_unknown = True
 
     if confirmed:
         return _emit_archived(already_archived=False, lease_token=lease_token)
-    release_archival_lease(state_path, token=lease_token, unknown_outcome=err_msg)
+    if outcome_unknown:
+        unknown_detail = err_msg or "source archival outcome could not be confirmed"
+        release_archival_lease(state_path, token=lease_token, unknown_outcome=unknown_detail)
+        try:
+            updated = record_archive_blocked(
+                state_path, handshake_ok=True, blockers=[unknown_detail], error=unknown_detail
+            )
+            lc_val = updated.get("lifecycle_state")
+        except (ValueError, OSError):
+            lc_val = state.get("lifecycle_state")
+        return _emit_unknown(unknown_detail, lifecycle_val=lc_val)
+    release_archival_lease(state_path, token=lease_token)
     return _emit_blocked(ok=True, blockers_list=[err_msg] if err_msg else ["source archival read-back failed"], error=err_msg)
 
 

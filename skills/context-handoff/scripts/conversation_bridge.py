@@ -202,15 +202,38 @@ class ConversationClient:
         else:
             effective_timeout = self.timeout
 
+        read_deadline = time.monotonic() + effective_timeout
         try:
             with opener.open(req, timeout=effective_timeout) as resp:
-                raw_bytes = resp.read(_MAX_HTTP_RESPONSE_BYTES + 1)
-                if len(raw_bytes) > _MAX_HTTP_RESPONSE_BYTES:
+                raw_sock = getattr(getattr(resp, "fp", None), "raw", None)
+                sock = getattr(raw_sock, "_sock", None)
+                chunks: list[bytes] = []
+                total_read = 0
+                read_limit = _MAX_HTTP_RESPONSE_BYTES + 1
+                while total_read < read_limit:
+                    rem_budget = read_deadline - time.monotonic()
+                    if rem_budget <= 0:
+                        raise TimeoutError("overall RPC response deadline exceeded")
+                    if sock is not None:
+                        try:
+                            sock.settimeout(max(0.001, rem_budget))
+                        except OSError:
+                            pass
+                    read_size = min(65_536, read_limit - total_read)
+                    if hasattr(resp, "read1"):
+                        chunk = resp.read1(read_size)
+                    else:
+                        chunk = resp.read(read_size)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    total_read += len(chunk)
+                if total_read > _MAX_HTTP_RESPONSE_BYTES:
                     raise ConversationServiceError(
                         f"{method} response exceeded {_MAX_HTTP_RESPONSE_BYTES} byte limit",
                         uncertain=True,
                     )
-                raw_resp = raw_bytes.decode("utf-8", errors="replace")
+                raw_resp = b"".join(chunks).decode("utf-8", errors="replace")
         except urllib.error.HTTPError as exc:
             detail = ""
             try:
@@ -294,7 +317,10 @@ class ConversationClient:
         resp = self._call("CreateConversation", payload)
         conv = resp.get("conversation", resp)
         if not isinstance(conv, dict):
-            raise ConversationServiceError("CreateConversation returned invalid conversation")
+            raise ConversationServiceError(
+                "CreateConversation returned invalid conversation",
+                uncertain=True,
+            )
         return conv
 
     def _list_conversations_paged(
@@ -717,7 +743,7 @@ def scan_destination_handshake(
                 if isinstance(status, str) and status in HANDSHAKE_STATUSES:
                     if status == "verified" and cmd_failed:
                         continue
-                    perms_ok = bool(obj.get("permissions_verified", False)) and status == "verified"
+                    perms_ok = (obj.get("permissions_verified") is True) and status == "verified"
                     raw_mm = obj.get("mismatches")
                     mismatches = (
                         [str(m) for m in raw_mm] if isinstance(raw_mm, list) else None
@@ -846,7 +872,7 @@ def await_handshake(
             return {
                 "status": str(cached_persisted["status"]),
                 "source": str(cached_persisted["source"]),
-                "permissions_verified": bool(cached_persisted.get("permissions_verified", False)),
+                "permissions_verified": cached_persisted.get("permissions_verified") is True,
             }
 
         sig = _transcript_signature(dest_transcript)
@@ -867,7 +893,7 @@ def await_handshake(
             return _make_result(
                 str(found["status"]),
                 str(found["source"]),
-                bool(found.get("permissions_verified", False)),
+                found.get("permissions_verified") is True,
                 mismatches=found.get("mismatches"),
                 reason=found.get("reason"),
             )
@@ -913,7 +939,7 @@ def await_handshake(
                         return _make_result(
                             str(found_after_idle["status"]),
                             str(found_after_idle["source"]),
-                            bool(found_after_idle.get("permissions_verified", False)),
+                            found_after_idle.get("permissions_verified") is True,
                             mismatches=found_after_idle.get("mismatches"),
                             reason=found_after_idle.get("reason"),
                         )

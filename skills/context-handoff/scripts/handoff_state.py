@@ -88,6 +88,12 @@ def _ensure_v2_scaffold(
                 closure[key] = list(raw_cl[key]) if key == "blockers" and isinstance(raw_cl[key], list) else raw_cl[key]
         if isinstance(raw_cl.get("archival_outcome_unknown"), str) and raw_cl["archival_outcome_unknown"].strip():
             closure["archival_outcome_unknown"] = raw_cl["archival_outcome_unknown"].strip()
+        if raw_cl.get("remote_archived_confirmed") is True:
+            closure["remote_archived_confirmed"] = True
+        if isinstance(raw_cl.get("remote_archived_at"), str) and raw_cl["remote_archived_at"].strip():
+            closure["remote_archived_at"] = raw_cl["remote_archived_at"].strip()
+        if isinstance(raw_cl.get("reconciliation_error"), str) and raw_cl["reconciliation_error"].strip():
+            closure["reconciliation_error"] = raw_cl["reconciliation_error"].strip()
 
     lifecycle = current.get("lifecycle_state")
     if lifecycle not in LIFECYCLE_STATES:
@@ -653,7 +659,7 @@ def record_handshake(
                 "Cannot transition transaction to VERIFIED from transcript without verified permissions"
             )
 
-        perms_ok = bool(permissions_verified) and status == "verified"
+        perms_ok = (permissions_verified is True) and status == "verified"
         updated["handshake"] = {
             "status": status,
             "permissions_verified": perms_ok,
@@ -983,12 +989,12 @@ def record_archive_blocked(
         ):
             return current
         updated = _ensure_v2_scaffold(current, now_iso)
-        updated["closure"] = {
-            "archived_confirmed": False,
-            "archived_at": None,
-            "blockers": [str(b) for b in blockers],
-            "error": error,
-        }
+        merged_closure = dict(updated.get("closure") or _default_closure())
+        merged_closure["archived_confirmed"] = False
+        merged_closure["archived_at"] = None
+        merged_closure["blockers"] = [str(b) for b in blockers]
+        merged_closure["error"] = error
+        updated["closure"] = merged_closure
         hs = updated["handshake"]
         locked_hs_ok = (
             updated.get("lifecycle_state") == "VERIFIED"
@@ -1016,6 +1022,6 @@ def extract_persisted_handshake(state: dict[str, Any]) -> dict[str, Any] | None:
         return None
     return {
         "status": status,
-        "permissions_verified": bool(hs.get("permissions_verified", False)),
+        "permissions_verified": hs.get("permissions_verified") is True,
         "source": "persisted_state",
     }

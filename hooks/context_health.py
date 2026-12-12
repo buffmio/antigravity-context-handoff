@@ -215,6 +215,9 @@ def _default_state(now_iso: str) -> dict[str, Any]:
         "transcript_mtime_ns": None,
         "head_sample_hash": "",
         "tail_sample_hash": "",
+        "last_usage_offset": None,
+        "last_usage_len": 0,
+        "last_usage_hash": "",
         "byte_offset": 0,
         "last_step_index": None,
         "cache_field_missing": False,
@@ -358,6 +361,9 @@ def _normalize_state(raw: Any, now_iso: str) -> tuple[dict[str, Any], bool]:
     raw_tail_hash = raw.get("tail_sample_hash")
     tail_sample_hash = raw_tail_hash if isinstance(raw_tail_hash, str) else ""
 
+    raw_usage_hash = raw.get("last_usage_hash")
+    last_usage_hash = raw_usage_hash if isinstance(raw_usage_hash, str) else ""
+
     return {
         "schema_version": SCHEMA_VERSION,
         "transcript_name": transcript_name,
@@ -366,6 +372,9 @@ def _normalize_state(raw: Any, now_iso: str) -> tuple[dict[str, Any], bool]:
         "transcript_mtime_ns": _non_neg_int(raw.get("transcript_mtime_ns")),
         "head_sample_hash": head_sample_hash,
         "tail_sample_hash": tail_sample_hash,
+        "last_usage_offset": _non_neg_int(raw.get("last_usage_offset")),
+        "last_usage_len": _non_neg_int(raw.get("last_usage_len")) or 0,
+        "last_usage_hash": last_usage_hash,
         "byte_offset": _non_neg_int(raw.get("byte_offset")) or 0,
         "last_step_index": _non_neg_int(raw.get("last_step_index")),
         "last_step_in_progress": raw.get("last_step_in_progress") is True,
@@ -658,28 +667,45 @@ def _is_managed_tmp_file(name: str) -> bool:
     return name.startswith(".") and name.endswith(".tmp") and len(name) > len("..tmp")
 
 
+_UNSET: Any = object()
+
+
 def _prune_stale_handoffs(
     data_dir: Path,
     now_dt: datetime,
     retention_days: int | None,
-) -> None:
+    *,
+    max_scan_entries: int | None = _UNSET,
+    time_budget_sec: float | None = None,
+) -> dict[str, Any]:
     """Fail-open, bounded pruning of expired terminal/abandoned handoffs and orphan backups."""
+    summary: dict[str, Any] = {
+        "pruned": 0,
+        "handoffs_complete": True,
+        "backups_skipped_reason": None,
+    }
     if retention_days is None or retention_days <= 0:
-        return
+        return summary
+    scan_limit: int | None = MAX_PRUNE_SCAN_ENTRIES if max_scan_entries is _UNSET else max_scan_entries
+    budget_sec = PRUNE_TIME_BUDGET_SEC if time_budget_sec is None else max(0.001, float(time_budget_sec))
     try:
         cutoff = now_dt - timedelta(days=retention_days)
-        deadline = time.monotonic() + PRUNE_TIME_BUDGET_SEC
+        deadline = time.monotonic() + budget_sec
     except OSError:
-        return
+        return summary
 
     handoffs_dir = _safe_managed_subdir(data_dir, "handoffs")
     backups_dir = _safe_managed_subdir(data_dir, "backups")
     # If handoffs exists as a symlink, abort completely so we never touch backups blindly.
     try:
         if (data_dir / "handoffs").is_symlink():
-            return
+            summary["handoffs_complete"] = False
+            summary["backups_skipped_reason"] = "symlink_handoffs_dir"
+            return summary
     except OSError:
-        return
+        summary["handoffs_complete"] = False
+        summary["backups_skipped_reason"] = "io_error"
+        return summary
 
     pruned = 0
     handoffs_complete = True
@@ -694,7 +720,9 @@ def _prune_stale_handoffs(
         try:
             sorted_entries = _list_sorted_dir_entries(handoffs_dir)
         except OSError:
-            return
+            summary["handoffs_complete"] = False
+            summary["backups_skipped_reason"] = "io_error"
+            return summary
         json_entries = [e for e in sorted_entries if e.name.endswith(".json")]
         other_handoff_entries = [e for e in sorted_entries if not e.name.endswith(".json")]
 
@@ -705,7 +733,7 @@ def _prune_stale_handoffs(
         last_json_name: str | None = None
 
         for dir_entry in ordered_json:
-            if json_scanned >= MAX_PRUNE_SCAN_ENTRIES or time.monotonic() >= deadline:
+            if (scan_limit is not None and json_scanned >= scan_limit) or time.monotonic() >= deadline:
                 json_truncated = True
                 handoffs_complete = False
                 break
@@ -782,7 +810,7 @@ def _prune_stale_handoffs(
         for dir_entry in other_handoff_entries:
             if (
                 pruned >= MAX_PRUNE_ENTRIES_PER_CALL
-                or other_scanned >= MAX_PRUNE_SCAN_ENTRIES
+                or (scan_limit is not None and other_scanned >= scan_limit)
                 or time.monotonic() >= deadline
             ):
                 break
@@ -820,7 +848,10 @@ def _prune_stale_handoffs(
         try:
             sorted_backups = _list_sorted_dir_entries(backups_dir)
         except OSError:
-            return
+            summary["pruned"] = pruned
+            summary["handoffs_complete"] = handoffs_complete
+            summary["backups_skipped_reason"] = "io_error"
+            return summary
         cursor = _read_prune_cursor(backups_dir)
         ordered_backups = _rotate_entries_from_cursor(sorted_backups, cursor)
         backups_scanned = 0
@@ -830,7 +861,7 @@ def _prune_stale_handoffs(
         for dir_entry in ordered_backups:
             if (
                 pruned >= MAX_PRUNE_ENTRIES_PER_CALL
-                or backups_scanned >= MAX_PRUNE_SCAN_ENTRIES
+                or (scan_limit is not None and backups_scanned >= scan_limit)
                 or time.monotonic() >= deadline
             ):
                 backups_truncated = True
@@ -866,6 +897,12 @@ def _prune_stale_handoffs(
                 continue
 
         _write_prune_cursor(backups_dir, last_backup_name if backups_truncated else None)
+    elif not handoffs_complete:
+        summary["backups_skipped_reason"] = "incomplete_handoffs_scan"
+
+    summary["pruned"] = pruned
+    summary["handoffs_complete"] = handoffs_complete
+    return summary
 
 
 def _fingerprint_tool_call(call: dict[str, Any]) -> tuple[str, str, bool, bool]:
@@ -945,6 +982,9 @@ def _reset_derived_scan_state(state: dict[str, Any]) -> None:
     state["transcript_mtime_ns"] = None
     state["head_sample_hash"] = ""
     state["tail_sample_hash"] = ""
+    state["last_usage_offset"] = None
+    state["last_usage_len"] = 0
+    state["last_usage_hash"] = ""
 
 
 def _apply_rewind(state: dict[str, Any], idx: int) -> None:
@@ -1010,6 +1050,9 @@ def _read_transcript_entries(
             prev_mtime_ns = state.get("transcript_mtime_ns")
             prev_head_hash = state.get("head_sample_hash") or ""
             prev_tail_hash = state.get("tail_sample_hash") or ""
+            prev_usage_offset = _non_neg_int(state.get("last_usage_offset"))
+            prev_usage_len = _non_neg_int(state.get("last_usage_len")) or 0
+            prev_usage_hash = state.get("last_usage_hash") or ""
 
             replaced_or_rewritten = False
             if file_size < byte_offset:
@@ -1041,6 +1084,19 @@ def _read_transcript_entries(
                         sample_bytes = handle.read(byte_offset - sample_start)
                         cur_tail_hash = hashlib.sha256(sample_bytes).hexdigest()[:16]
                         if cur_tail_hash != prev_tail_hash:
+                            replaced_or_rewritten = True
+                    if (
+                        not replaced_or_rewritten
+                        and prev_usage_hash
+                        and prev_usage_offset is not None
+                        and prev_usage_len > 0
+                        and (prev_usage_offset + prev_usage_len) <= byte_offset
+                    ):
+                        handle.seek(prev_usage_offset)
+                        cur_usage_hash = hashlib.sha256(
+                            handle.read(prev_usage_len)
+                        ).hexdigest()[:16]
+                        if cur_usage_hash != prev_usage_hash:
                             replaced_or_rewritten = True
 
             if replaced_or_rewritten:
@@ -1110,6 +1166,12 @@ def _read_transcript_entries(
                     continue
                 if not raw_line.endswith(b"\n"):
                     break
+                line_offset = byte_offset + consumed
+                if b'"input_tokens"' in raw_line:
+                    u_len = min(len(raw_line), 4096)
+                    state["last_usage_offset"] = line_offset
+                    state["last_usage_len"] = u_len
+                    state["last_usage_hash"] = hashlib.sha256(raw_line[:u_len]).hexdigest()[:16]
                 raw_entries.append(raw_line)
                 consumed += len(raw_line)
             if consumed >= MAX_TAIL_BYTES_PER_CALL and (byte_offset + consumed) < file_size:
