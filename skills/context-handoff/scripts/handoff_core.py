@@ -342,12 +342,25 @@ def locked_update_json(
         thread_lock.release()
 
 
-def safe_unlink_lock(lock_path: Path, *, unlink_target: Path | None = None) -> bool:
+def safe_unlink_lock(
+    lock_path: Path,
+    *,
+    unlink_target: Path | None = None,
+    should_unlink: Callable[[], bool] | None = None,
+) -> bool:
     """Safely remove a lock file (and optionally its paired data file) only when uncontended.
 
-    Returns True if removal proceeded without lock contention.
+    When `should_unlink` is provided, acquires the lock (creating it if needed so
+    concurrent `locked_update_json` writers synchronize) and evaluates `should_unlink()`
+    while holding the lock before unlinking.
     """
     if fcntl is None:
+        if should_unlink is not None:
+            try:
+                if not should_unlink():
+                    return False
+            except OSError:
+                return False
         removed = False
         try:
             if unlink_target is not None:
@@ -358,8 +371,9 @@ def safe_unlink_lock(lock_path: Path, *, unlink_target: Path | None = None) -> b
         except OSError:
             return False
 
+    open_flags = (os.O_CREAT | os.O_RDWR) if should_unlink is not None else os.O_RDONLY
     try:
-        fd = os.open(str(lock_path), os.O_RDONLY)
+        fd = os.open(str(lock_path), open_flags, 0o600)
     except FileNotFoundError:
         if unlink_target is not None:
             try:
@@ -380,6 +394,8 @@ def safe_unlink_lock(lock_path: Path, *, unlink_target: Path | None = None) -> b
             fd_stat = os.fstat(fd)
             path_stat = os.stat(lock_path)
             if fd_stat.st_ino != path_stat.st_ino or fd_stat.st_dev != path_stat.st_dev:
+                return False
+            if should_unlink is not None and not should_unlink():
                 return False
             if unlink_target is not None:
                 unlink_target.unlink(missing_ok=True)

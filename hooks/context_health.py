@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -209,6 +210,9 @@ def _default_state(now_iso: str) -> dict[str, Any]:
     state: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "transcript_name": None,
+        "transcript_dev": None,
+        "transcript_ino": None,
+        "tail_sample_hash": "",
         "byte_offset": 0,
         "last_step_index": None,
         "cache_field_missing": False,
@@ -346,9 +350,15 @@ def _normalize_state(raw: Any, now_iso: str) -> tuple[dict[str, Any], bool]:
     raw_sig = raw.get("last_call_sig")
     last_call_sig = raw_sig if isinstance(raw_sig, str) else ""
 
+    raw_tail_hash = raw.get("tail_sample_hash")
+    tail_sample_hash = raw_tail_hash if isinstance(raw_tail_hash, str) else ""
+
     return {
         "schema_version": SCHEMA_VERSION,
         "transcript_name": transcript_name,
+        "transcript_dev": _non_neg_int(raw.get("transcript_dev")),
+        "transcript_ino": _non_neg_int(raw.get("transcript_ino")),
+        "tail_sample_hash": tail_sample_hash,
         "byte_offset": _non_neg_int(raw.get("byte_offset")) or 0,
         "last_step_index": _non_neg_int(raw.get("last_step_index")),
         "last_step_in_progress": raw.get("last_step_in_progress") is True,
@@ -399,81 +409,204 @@ def _normalize_state(raw: Any, now_iso: str) -> tuple[dict[str, Any], bool]:
     }, True
 
 
-def _prune_stale_sessions(sessions_dir: Path, keep_path: Path, now_dt: datetime) -> None:
+_PRUNE_CURSOR_FILENAME = ".prune_cursor"
+_PRUNABLE_HANDOFF_STATES = frozenset({"ARCHIVED", "BLOCKED", "PREPARED"})
+
+
+def _safe_managed_subdir(parent_dir: Path, subdir_name: str | None = None) -> Path | None:
+    """Return resolved path for a managed directory only if it is NOT a symlink."""
     try:
-        if not sessions_dir.is_dir():
+        target = (parent_dir / subdir_name) if subdir_name is not None else parent_dir
+        if target.is_symlink() or not target.is_dir():
+            return None
+        resolved_target = target.resolve()
+        if subdir_name is not None:
+            resolved_parent = parent_dir.resolve()
+            if resolved_target.parent != resolved_parent:
+                return None
+        return resolved_target
+    except OSError:
+        return None
+
+
+def _list_sorted_dir_entries(managed_dir: Path) -> list[os.DirEntry[str]]:
+    """Collect regular non-symlink directory entries sorted deterministically by name."""
+    entries: list[os.DirEntry[str]] = []
+    with os.scandir(managed_dir) as it:
+        for dir_entry in it:
+            if dir_entry.name == _PRUNE_CURSOR_FILENAME:
+                continue
+            try:
+                if dir_entry.is_file(follow_symlinks=False):
+                    entries.append(dir_entry)
+            except OSError:
+                continue
+    entries.sort(key=lambda e: e.name)
+    return entries
+
+
+def _read_prune_cursor(managed_dir: Path) -> str:
+    cursor_path = managed_dir / _PRUNE_CURSOR_FILENAME
+    try:
+        if cursor_path.is_symlink() or not cursor_path.is_file():
+            return ""
+        raw = cursor_path.read_text(encoding="utf-8")[:256].strip()
+        return raw if raw and "/" not in raw and "\\" not in raw else ""
+    except OSError:
+        return ""
+
+
+def _write_prune_cursor(managed_dir: Path, cursor_name: str | None) -> None:
+    cursor_path = managed_dir / _PRUNE_CURSOR_FILENAME
+    try:
+        if cursor_path.is_symlink():
             return
+        if not cursor_name:
+            cursor_path.unlink(missing_ok=True)
+            return
+        cursor_path.write_text(cursor_name + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _rotate_entries_from_cursor(
+    entries: list[os.DirEntry[str]],
+    cursor: str,
+) -> list[os.DirEntry[str]]:
+    if not cursor or not entries:
+        return entries
+    for idx, entry in enumerate(entries):
+        if entry.name > cursor:
+            return entries[idx:] + entries[:idx]
+    return entries
+
+
+def _parse_entry_updated_dt(
+    data: dict[str, Any],
+    mtime_dt: datetime,
+    *,
+    keys: tuple[str, ...] = ("updated_at",),
+) -> datetime:
+    for ts_key in keys:
+        raw_ts = data.get(ts_key)
+        if isinstance(raw_ts, str) and raw_ts.strip():
+            try:
+                return parse_iso_utc(raw_ts)
+            except ValueError:
+                continue
+    return mtime_dt
+
+
+def _is_plugin_session_dict(data: dict[str, Any]) -> bool:
+    return isinstance(data, dict) and ("schema_version" in data or "updated_at" in data)
+
+
+def _is_plugin_handoff_packet_file(path: Path) -> bool:
+    """Return True only if path is a non-symlink file starting with our packet header."""
+    try:
+        if path.is_symlink() or not path.is_file():
+            return False
+        with open(path, "rb") as handle:
+            head = handle.read(1024).decode("utf-8", errors="ignore")
+    except OSError:
+        return False
+    lines = [ln.strip() for ln in head.splitlines() if ln.strip()]
+    if not lines or lines[0] != "# Context Handoff Packet":
+        return False
+    return any(ln.startswith("- Handoff ID:") for ln in lines[1:12])
+
+
+def _prune_stale_sessions(sessions_dir: Path, keep_path: Path, now_dt: datetime) -> None:
+    managed_sessions = _safe_managed_subdir(sessions_dir)
+    if managed_sessions is None:
+        return
+    try:
         keep_resolved = keep_path.resolve()
         keep_lock_resolved = (keep_path.parent / f"{keep_path.name}.lock").resolve()
         cutoff = now_dt - timedelta(days=STALE_SESSION_DAYS)
         deadline = time.monotonic() + PRUNE_TIME_BUDGET_SEC
+        sorted_entries = _list_sorted_dir_entries(managed_sessions)
     except OSError:
         return
+
+    cursor = _read_prune_cursor(managed_sessions)
+    ordered = _rotate_entries_from_cursor(sorted_entries, cursor)
 
     scanned = 0
     pruned = 0
-    try:
-        with os.scandir(sessions_dir) as it:
-            for dir_entry in it:
-                if (
-                    pruned >= MAX_PRUNE_ENTRIES_PER_CALL
-                    or scanned >= MAX_PRUNE_SCAN_ENTRIES
-                    or time.monotonic() >= deadline
-                ):
-                    break
-                try:
-                    entry = Path(dir_entry.path)
-                    resolved = entry.resolve()
-                    if resolved in {keep_resolved, keep_lock_resolved}:
-                        continue
-                    if not dir_entry.is_file(follow_symlinks=False):
-                        continue
-                    scanned += 1
-                    if entry.suffix == ".json":
-                        st = dir_entry.stat(follow_symlinks=False)
-                        mtime_dt = datetime.fromtimestamp(st.st_mtime, tz=timezone.utc)
-                        data = read_json_safe(entry, default={})
-                        raw_ts = data.get("updated_at")
-                        updated_dt: datetime | None = None
-                        if isinstance(raw_ts, str) and raw_ts.strip():
-                            try:
-                                updated_dt = parse_iso_utc(raw_ts)
-                            except ValueError:
-                                updated_dt = None
-                        if updated_dt is None:
-                            updated_dt = mtime_dt
-                        if updated_dt < cutoff:
-                            lock_path = entry.parent / f"{entry.name}.lock"
-                            if safe_unlink_lock(lock_path, unlink_target=entry):
-                                pruned += 1
-                    elif entry.name.endswith(".json.lock"):
-                        paired_json = entry.with_name(entry.name[: -len(".lock")])
-                        if paired_json.exists():
-                            continue
-                        mtime_dt = datetime.fromtimestamp(
-                            dir_entry.stat(follow_symlinks=False).st_mtime, tz=timezone.utc
-                        )
-                        if mtime_dt < cutoff and safe_unlink_lock(entry):
-                            pruned += 1
-                    elif entry.suffix == ".tmp":
-                        mtime_dt = datetime.fromtimestamp(
-                            dir_entry.stat(follow_symlinks=False).st_mtime, tz=timezone.utc
-                        )
-                        if mtime_dt < cutoff:
-                            entry.unlink(missing_ok=True)
-                            pruned += 1
-                except OSError:
+    truncated = False
+    last_scanned_name: str | None = None
+    for dir_entry in ordered:
+        if (
+            pruned >= MAX_PRUNE_ENTRIES_PER_CALL
+            or scanned >= MAX_PRUNE_SCAN_ENTRIES
+            or time.monotonic() >= deadline
+        ):
+            truncated = True
+            break
+        try:
+            entry = Path(dir_entry.path)
+            resolved = entry.resolve()
+            if resolved in {keep_resolved, keep_lock_resolved}:
+                last_scanned_name = dir_entry.name
+                continue
+            scanned += 1
+            last_scanned_name = dir_entry.name
+            if entry.suffix == ".json":
+                st = dir_entry.stat(follow_symlinks=False)
+                mtime_dt = datetime.fromtimestamp(st.st_mtime, tz=timezone.utc)
+                data = read_json_safe(entry, default={})
+                if not _is_plugin_session_dict(data):
                     continue
-    except OSError:
-        return
+                updated_dt = _parse_entry_updated_dt(data, mtime_dt)
+                if updated_dt < cutoff:
+                    lock_path = entry.parent / f"{entry.name}.lock"
+
+                    def _session_still_stale(target: Path = entry) -> bool:
+                        if target.is_symlink() or not target.is_file():
+                            return False
+                        cur_mtime = datetime.fromtimestamp(
+                            target.stat().st_mtime, tz=timezone.utc
+                        )
+                        cur_data = read_json_safe(target, default={})
+                        if not _is_plugin_session_dict(cur_data):
+                            return False
+                        return _parse_entry_updated_dt(cur_data, cur_mtime) < cutoff
+
+                    if safe_unlink_lock(
+                        lock_path,
+                        unlink_target=entry,
+                        should_unlink=_session_still_stale,
+                    ):
+                        pruned += 1
+            elif entry.name.endswith(".json.lock"):
+                paired_json = entry.with_name(entry.name[: -len(".lock")])
+                if paired_json.exists():
+                    continue
+                mtime_dt = datetime.fromtimestamp(
+                    dir_entry.stat(follow_symlinks=False).st_mtime, tz=timezone.utc
+                )
+                if mtime_dt < cutoff and safe_unlink_lock(
+                    entry,
+                    should_unlink=lambda p=paired_json: not p.exists(),
+                ):
+                    pruned += 1
+            elif entry.suffix == ".tmp":
+                mtime_dt = datetime.fromtimestamp(
+                    dir_entry.stat(follow_symlinks=False).st_mtime, tz=timezone.utc
+                )
+                if mtime_dt < cutoff:
+                    entry.unlink(missing_ok=True)
+                    pruned += 1
+        except OSError:
+            continue
+
+    _write_prune_cursor(managed_sessions, last_scanned_name if truncated else None)
 
 
-_PRUNABLE_HANDOFF_STATES = frozenset({"ARCHIVED", "BLOCKED", "PREPARED"})
-
-
-def _resolve_managed_backup_path(backups_dir: Path, raw_path: Any) -> Path | None:
+def _resolve_managed_backup_path(backups_dir: Path | None, raw_path: Any) -> Path | None:
     """Return resolved path only when it is a regular non-symlink file inside backups_dir."""
-    if not isinstance(raw_path, str) or not raw_path.strip():
+    if backups_dir is None or not isinstance(raw_path, str) or not raw_path.strip():
         return None
     try:
         candidate = Path(raw_path.strip()).expanduser()
@@ -487,6 +620,32 @@ def _resolve_managed_backup_path(backups_dir: Path, raw_path: Any) -> Path | Non
         return None
 
 
+def _is_prunable_handoff_record(
+    target: Path,
+    cutoff: datetime,
+    *,
+    expected_backup_raw: Any | None = None,
+    check_backup_unchanged: bool = False,
+) -> bool:
+    if target.is_symlink() or not target.is_file():
+        return False
+    mtime_dt = datetime.fromtimestamp(target.stat().st_mtime, tz=timezone.utc)
+    data = read_json_safe(target, default={})
+    if not isinstance(data, dict) or not data:
+        return False
+    lifecycle = data.get("lifecycle_state")
+    if not isinstance(lifecycle, str) or lifecycle not in _PRUNABLE_HANDOFF_STATES:
+        return False
+    if data.get("dispatch_lease") or data.get("archival_lease"):
+        return False
+    if check_backup_unchanged and data.get("backup_packet_path") != expected_backup_raw:
+        return False
+    updated_dt = _parse_entry_updated_dt(
+        data, mtime_dt, keys=("updated_at", "created_at")
+    )
+    return updated_dt < cutoff
+
+
 def _prune_stale_handoffs(
     data_dir: Path,
     now_dt: datetime,
@@ -496,138 +655,184 @@ def _prune_stale_handoffs(
     if retention_days is None or retention_days <= 0:
         return
     try:
-        handoffs_dir = data_dir / "handoffs"
-        backups_dir = (data_dir / "backups").resolve()
         cutoff = now_dt - timedelta(days=retention_days)
         deadline = time.monotonic() + PRUNE_TIME_BUDGET_SEC
     except OSError:
         return
 
+    handoffs_dir = _safe_managed_subdir(data_dir, "handoffs")
+    backups_dir = _safe_managed_subdir(data_dir, "backups")
+    # If handoffs exists as a symlink, abort completely so we never touch backups blindly.
+    try:
+        if (data_dir / "handoffs").is_symlink():
+            return
+    except OSError:
+        return
+
     scanned = 0
     pruned = 0
-    handoffs_truncated = False
+    handoffs_complete = True
     protected_backups: set[Path] = set()
+    backup_ref_counts: dict[Path, int] = {}
+    candidate_records: list[tuple[Path, Any, Path | None]] = []
+    other_handoff_entries: list[os.DirEntry[str]] = []
 
-    if handoffs_dir.is_dir():
+    # Pass 1: inspect ALL handoff .json files to build an exact reference protection map
+    # before deleting any state or backup.
+    if handoffs_dir is not None:
         try:
-            with os.scandir(handoffs_dir) as it:
-                for dir_entry in it:
-                    if (
-                        pruned >= MAX_PRUNE_ENTRIES_PER_CALL
-                        or scanned >= MAX_PRUNE_SCAN_ENTRIES
-                        or time.monotonic() >= deadline
-                    ):
-                        handoffs_truncated = True
-                        break
-                    try:
-                        if not dir_entry.is_file(follow_symlinks=False):
-                            continue
-                        entry = Path(dir_entry.path)
-                        scanned += 1
-                        if entry.suffix == ".json":
-                            st = dir_entry.stat(follow_symlinks=False)
-                            mtime_dt = datetime.fromtimestamp(st.st_mtime, tz=timezone.utc)
-                            data = read_json_safe(entry, default={})
-                            lifecycle = data.get("lifecycle_state")
-                            managed_bp = _resolve_managed_backup_path(
-                                backups_dir, data.get("backup_packet_path")
-                            )
-                            default_bp = _resolve_managed_backup_path(
-                                backups_dir, str(backups_dir / f"{entry.stem}.md")
-                            )
-                            paired_backups = {
-                                bp for bp in (managed_bp, default_bp) if bp is not None
-                            }
-
-                            updated_dt: datetime | None = None
-                            for ts_key in ("updated_at", "created_at"):
-                                raw_ts = data.get(ts_key)
-                                if isinstance(raw_ts, str) and raw_ts.strip():
-                                    try:
-                                        updated_dt = parse_iso_utc(raw_ts)
-                                        break
-                                    except ValueError:
-                                        continue
-                            if updated_dt is None:
-                                updated_dt = mtime_dt
-
-                            can_prune = (
-                                isinstance(lifecycle, str)
-                                and lifecycle in _PRUNABLE_HANDOFF_STATES
-                                and updated_dt < cutoff
-                            )
-                            if can_prune:
-                                lock_path = entry.parent / f"{entry.name}.lock"
-                                if safe_unlink_lock(lock_path, unlink_target=entry):
-                                    pruned += 1
-                                    for bp in paired_backups:
-                                        try:
-                                            if not bp.is_symlink() and bp.resolve().parent == backups_dir:
-                                                bp.unlink(missing_ok=True)
-                                        except OSError:
-                                            pass
-                                else:
-                                    protected_backups.update(paired_backups)
-                            else:
-                                protected_backups.update(paired_backups)
-                        elif entry.name.endswith(".json.lock"):
-                            paired_json = entry.with_name(entry.name[: -len(".lock")])
-                            if paired_json.exists():
-                                continue
-                            mtime_dt = datetime.fromtimestamp(
-                                dir_entry.stat(follow_symlinks=False).st_mtime,
-                                tz=timezone.utc,
-                            )
-                            if mtime_dt < cutoff and safe_unlink_lock(entry):
-                                pruned += 1
-                        elif entry.suffix == ".tmp":
-                            mtime_dt = datetime.fromtimestamp(
-                                dir_entry.stat(follow_symlinks=False).st_mtime,
-                                tz=timezone.utc,
-                            )
-                            if mtime_dt < cutoff:
-                                entry.unlink(missing_ok=True)
-                                pruned += 1
-                    except OSError:
-                        continue
+            sorted_entries = _list_sorted_dir_entries(handoffs_dir)
         except OSError:
             return
+        for dir_entry in sorted_entries:
+            if scanned >= MAX_PRUNE_SCAN_ENTRIES or time.monotonic() >= deadline:
+                handoffs_complete = False
+                break
+            try:
+                entry = Path(dir_entry.path)
+                scanned += 1
+                if entry.suffix != ".json":
+                    other_handoff_entries.append(dir_entry)
+                    continue
+                data = read_json_safe(entry, default={})
+                raw_bp = data.get("backup_packet_path") if isinstance(data, dict) else None
+                managed_bp = _resolve_managed_backup_path(backups_dir, raw_bp)
+                if managed_bp is not None:
+                    backup_ref_counts[managed_bp] = backup_ref_counts.get(managed_bp, 0) + 1
+                if _is_prunable_handoff_record(entry, cutoff):
+                    candidate_records.append((entry, raw_bp, managed_bp))
+                elif managed_bp is not None:
+                    protected_backups.add(managed_bp)
+            except OSError:
+                handoffs_complete = False
+                continue
 
-    if not handoffs_truncated and backups_dir.is_dir():
-        try:
-            with os.scandir(backups_dir) as it:
-                for dir_entry in it:
-                    if (
-                        pruned >= MAX_PRUNE_ENTRIES_PER_CALL
-                        or scanned >= MAX_PRUNE_SCAN_ENTRIES
-                        or time.monotonic() >= deadline
-                    ):
-                        break
-                    try:
-                        if not dir_entry.is_file(follow_symlinks=False):
-                            continue
-                        entry = Path(dir_entry.path)
-                        scanned += 1
-                        mtime_dt = datetime.fromtimestamp(
-                            dir_entry.stat(follow_symlinks=False).st_mtime,
-                            tz=timezone.utc,
-                        )
-                        if mtime_dt >= cutoff:
-                            continue
-                        if entry.suffix == ".md":
-                            if entry.resolve() in protected_backups:
-                                continue
-                            if (handoffs_dir / f"{entry.stem}.json").exists():
-                                continue
-                            entry.unlink(missing_ok=True)
-                            pruned += 1
-                        elif entry.suffix == ".tmp":
-                            entry.unlink(missing_ok=True)
-                            pruned += 1
-                    except OSError:
+        # Pass 2: delete eligible handoff states after re-verifying under lock;
+        # only unlink the explicitly owned backup when Pass 1 completed with full reference visibility.
+        for entry, raw_bp, managed_bp in candidate_records:
+            if pruned >= MAX_PRUNE_ENTRIES_PER_CALL or time.monotonic() >= deadline:
+                break
+            try:
+                lock_path = entry.parent / f"{entry.name}.lock"
+
+                def _handoff_still_prunable(
+                    target: Path = entry,
+                    exp_bp: Any = raw_bp,
+                ) -> bool:
+                    return _is_prunable_handoff_record(
+                        target,
+                        cutoff,
+                        expected_backup_raw=exp_bp,
+                        check_backup_unchanged=True,
+                    )
+
+                if safe_unlink_lock(
+                    lock_path,
+                    unlink_target=entry,
+                    should_unlink=_handoff_still_prunable,
+                ):
+                    pruned += 1
+                    if managed_bp is not None:
+                        rem = backup_ref_counts.get(managed_bp, 1) - 1
+                        backup_ref_counts[managed_bp] = rem
+                        if (
+                            handoffs_complete
+                            and rem <= 0
+                            and managed_bp not in protected_backups
+                            and backups_dir is not None
+                        ):
+                            try:
+                                if (
+                                    not managed_bp.is_symlink()
+                                    and managed_bp.resolve().parent == backups_dir
+                                ):
+                                    managed_bp.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                elif managed_bp is not None:
+                    protected_backups.add(managed_bp)
+            except OSError:
+                if managed_bp is not None:
+                    protected_backups.add(managed_bp)
+                continue
+
+        # Clean up orphan locks and stale tmp files inside handoffs_dir
+        for dir_entry in other_handoff_entries:
+            if pruned >= MAX_PRUNE_ENTRIES_PER_CALL or time.monotonic() >= deadline:
+                break
+            try:
+                entry = Path(dir_entry.path)
+                if entry.name.endswith(".json.lock"):
+                    paired_json = entry.with_name(entry.name[: -len(".lock")])
+                    if paired_json.exists():
                         continue
+                    mtime_dt = datetime.fromtimestamp(
+                        dir_entry.stat(follow_symlinks=False).st_mtime,
+                        tz=timezone.utc,
+                    )
+                    if mtime_dt < cutoff and safe_unlink_lock(
+                        entry,
+                        should_unlink=lambda p=paired_json: not p.exists(),
+                    ):
+                        pruned += 1
+                elif entry.suffix == ".tmp":
+                    mtime_dt = datetime.fromtimestamp(
+                        dir_entry.stat(follow_symlinks=False).st_mtime,
+                        tz=timezone.utc,
+                    )
+                    if mtime_dt < cutoff:
+                        entry.unlink(missing_ok=True)
+                        pruned += 1
+            except OSError:
+                continue
+
+    # Pass 3: prune stale orphan plugin backups and temp files inside backups_dir.
+    # Only runs when handoffs/ was fully scanned and backups/ is a real non-symlink dir.
+    if handoffs_complete and backups_dir is not None:
+        try:
+            sorted_backups = _list_sorted_dir_entries(backups_dir)
         except OSError:
             return
+        cursor = _read_prune_cursor(backups_dir)
+        ordered_backups = _rotate_entries_from_cursor(sorted_backups, cursor)
+        backups_truncated = False
+        last_backup_name: str | None = None
+
+        for dir_entry in ordered_backups:
+            if (
+                pruned >= MAX_PRUNE_ENTRIES_PER_CALL
+                or scanned >= MAX_PRUNE_SCAN_ENTRIES
+                or time.monotonic() >= deadline
+            ):
+                backups_truncated = True
+                break
+            try:
+                entry = Path(dir_entry.path)
+                scanned += 1
+                last_backup_name = dir_entry.name
+                mtime_dt = datetime.fromtimestamp(
+                    dir_entry.stat(follow_symlinks=False).st_mtime,
+                    tz=timezone.utc,
+                )
+                if mtime_dt >= cutoff:
+                    continue
+                if entry.suffix == ".md":
+                    resolved_entry = entry.resolve()
+                    if resolved_entry in protected_backups:
+                        continue
+                    if handoffs_dir is not None and (handoffs_dir / f"{entry.stem}.json").exists():
+                        continue
+                    if not _is_plugin_handoff_packet_file(entry):
+                        continue
+                    entry.unlink(missing_ok=True)
+                    pruned += 1
+                elif entry.suffix == ".tmp":
+                    entry.unlink(missing_ok=True)
+                    pruned += 1
+            except OSError:
+                continue
+
+        _write_prune_cursor(backups_dir, last_backup_name if backups_truncated else None)
 
 
 def _fingerprint_tool_call(call: dict[str, Any]) -> tuple[str, str, bool, bool]:
@@ -702,6 +907,9 @@ def _reset_derived_scan_state(state: dict[str, Any]) -> None:
     state["rewind_count"] = 0
     state["read_hashes"] = {}
     state["post_compaction_rereads"] = 0
+    state["transcript_dev"] = None
+    state["transcript_ino"] = None
+    state["tail_sample_hash"] = ""
 
 
 def _apply_rewind(state: dict[str, Any], idx: int) -> None:
@@ -756,12 +964,41 @@ def _read_transcript_entries(
         state["transcript_name"] = transcript_path.name
 
         with open(transcript_path, "rb") as handle:
-            file_size = os.fstat(handle.fileno()).st_size
+            fstat = os.fstat(handle.fileno())
+            file_size = fstat.st_size
+            cur_dev = int(fstat.st_dev)
+            cur_ino = int(fstat.st_ino)
             byte_offset = state["byte_offset"]
+            prev_dev = state.get("transcript_dev")
+            prev_ino = state.get("transcript_ino")
+            prev_tail_hash = state.get("tail_sample_hash") or ""
+
+            replaced_or_rewritten = False
             if file_size < byte_offset:
+                replaced_or_rewritten = True
+            elif byte_offset > 0:
+                if (
+                    prev_dev is not None
+                    and prev_ino is not None
+                    and (cur_dev != prev_dev or cur_ino != prev_ino)
+                ):
+                    replaced_or_rewritten = True
+                elif prev_tail_hash:
+                    sample_start = max(0, byte_offset - 256)
+                    handle.seek(sample_start)
+                    sample_bytes = handle.read(byte_offset - sample_start)
+                    cur_tail_hash = hashlib.sha256(sample_bytes).hexdigest()[:16]
+                    if cur_tail_hash != prev_tail_hash:
+                        replaced_or_rewritten = True
+
+            if replaced_or_rewritten:
                 byte_offset = 0
                 _reset_derived_scan_state(state)
                 state["transcript_name"] = transcript_path.name
+
+            state["transcript_dev"] = cur_dev
+            state["transcript_ino"] = cur_ino
+
             if file_size == byte_offset:
                 return [], not bool(state.get("skip_to_newline"))
             handle.seek(byte_offset)
@@ -776,7 +1013,14 @@ def _read_transcript_entries(
                         state["skip_to_newline"] = False
                         break
                 if state.get("skip_to_newline"):
-                    state["byte_offset"] = byte_offset + consumed
+                    new_offset = byte_offset + consumed
+                    state["byte_offset"] = new_offset
+                    if new_offset > 0:
+                        s_start = max(0, new_offset - 256)
+                        handle.seek(s_start)
+                        state["tail_sample_hash"] = hashlib.sha256(
+                            handle.read(new_offset - s_start)
+                        ).hexdigest()[:16]
                     return [], False
             while consumed < MAX_TAIL_BYTES_PER_CALL:
                 raw_line = handle.readline(MAX_LINE_BYTES + 1)
@@ -815,7 +1059,14 @@ def _read_transcript_entries(
                 hit_byte_cap = True
             if consumed == 0:
                 return [], not hit_byte_cap
-            state["byte_offset"] = byte_offset + consumed
+            new_offset = byte_offset + consumed
+            state["byte_offset"] = new_offset
+            if new_offset > 0:
+                s_start = max(0, new_offset - 256)
+                handle.seek(s_start)
+                state["tail_sample_hash"] = hashlib.sha256(
+                    handle.read(new_offset - s_start)
+                ).hexdigest()[:16]
             return raw_entries, not hit_byte_cap
     except OSError:
         return [], True
@@ -845,6 +1096,11 @@ def _fold_oversized_entry(state: dict[str, Any], discarded_bytes: int, peek_type
 
 
 def _fold_generic_step(state: dict[str, Any], step: dict[str, Any], raw_len: int) -> None:
+    step_status = step.get("status")
+    upper_status = step_status.strip().upper() if isinstance(step_status, str) else ""
+    if upper_status in IN_PROGRESS_STEP_STATUSES:
+        return
+
     state["pending_bytes"] = (_non_neg_int(state.get("pending_bytes")) or 0) + raw_len
     trunc = step.get("truncated_fields")
     is_trunc = isinstance(trunc, list) and "content" in trunc

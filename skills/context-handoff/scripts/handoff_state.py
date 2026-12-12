@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sys
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -19,8 +20,10 @@ from handoff_core import (  # noqa: E402
     format_utc_z,
     locked_update_json,
     parse_iso_utc,
+    sha256_text,
     utc_now_iso,
 )
+from handoff_packet import parse_packet_header, validate_packet_text  # noqa: E402
 
 STATE_SCHEMA_VERSION = 2
 
@@ -83,6 +86,8 @@ def _ensure_v2_scaffold(
         for key in closure:
             if key in raw_cl:
                 closure[key] = list(raw_cl[key]) if key == "blockers" and isinstance(raw_cl[key], list) else raw_cl[key]
+        if isinstance(raw_cl.get("archival_outcome_unknown"), str) and raw_cl["archival_outcome_unknown"].strip():
+            closure["archival_outcome_unknown"] = raw_cl["archival_outcome_unknown"].strip()
 
     lifecycle = current.get("lifecycle_state")
     if lifecycle not in LIFECYCLE_STATES:
@@ -106,12 +111,18 @@ def _ensure_v2_scaffold(
         "handshake": handshake,
         "closure": closure,
     }
+    if isinstance(current.get("dispatched_packet_sha256"), str) and current["dispatched_packet_sha256"].strip():
+        base["dispatched_packet_sha256"] = current["dispatched_packet_sha256"].strip()
     if isinstance(current.get("parent_handoff_id"), str) and current["parent_handoff_id"].strip():
         base["parent_handoff_id"] = current["parent_handoff_id"].strip()
     if type(current.get("chain_hop")) is int and current["chain_hop"] >= 1:
         base["chain_hop"] = current["chain_hop"]
     if isinstance(current.get("dispatch_lease"), dict):
         base["dispatch_lease"] = dict(current["dispatch_lease"])
+    if isinstance(current.get("dispatch_uncertain"), dict):
+        base["dispatch_uncertain"] = dict(current["dispatch_uncertain"])
+    if isinstance(current.get("archival_lease"), dict):
+        base["archival_lease"] = dict(current["archival_lease"])
     if "blockers" in current and isinstance(current["blockers"], list):
         base["blockers"] = list(current["blockers"])
     return base
@@ -177,10 +188,37 @@ def _is_active_lease(lease: Any, now_dt: datetime) -> bool:
         return False
 
 
+def _check_locked_identity_conflicts(
+    current: dict[str, Any],
+    *,
+    handoff_id: str | None = None,
+    chain_id: str | None = None,
+    source_id: str | None = None,
+    project_id: str | None = None,
+) -> None:
+    if not isinstance(current, dict) or not current:
+        return
+    for key, incoming in (
+        ("handoff_id", handoff_id),
+        ("chain_id", chain_id),
+        ("source_id", source_id),
+        ("project_id", project_id),
+    ):
+        existing = current.get(key)
+        existing_clean = existing.strip() if isinstance(existing, str) and existing.strip() else None
+        incoming_clean = incoming.strip() if isinstance(incoming, str) and incoming.strip() else None
+        if existing_clean is not None and incoming_clean is not None and existing_clean != incoming_clean:
+            raise ValueError(
+                f"Transaction identity conflict on {key}: persisted={existing_clean!r}, "
+                f"got={incoming_clean!r}; create a new handoff_id and re-authorize"
+            )
+
+
 def acquire_dispatch_lease(
     state_path: Path,
     *,
     handoff_id: str,
+    expected_identity: dict[str, str | None] | None = None,
     lease_sec: float = 60.0,
 ) -> dict[str, Any]:
     """Atomically reserve destination allocation so concurrent dispatches cannot double-create."""
@@ -190,6 +228,14 @@ def acquire_dispatch_lease(
     owner_pid = os.getpid()
 
     def _acquire(current: dict[str, Any]) -> dict[str, Any]:
+        if expected_identity:
+            _check_locked_identity_conflicts(
+                current,
+                handoff_id=expected_identity.get("handoff_id") or handoff_id,
+                chain_id=expected_identity.get("chain_id"),
+                source_id=expected_identity.get("source_id"),
+                project_id=expected_identity.get("project_id"),
+            )
         allowed, deny_reason = can_allocate_destination(current)
         if not allowed:
             raise ValueError(deny_reason or f"Cannot dispatch handoff_id={handoff_id!r}")
@@ -298,6 +344,12 @@ def can_allocate_destination(state: dict[str, Any]) -> tuple[bool, str | None]:
             False,
             f"Cannot dispatch handoff_id={state.get('handoff_id')!r} from lifecycle_state={existing_lifecycle!r}",
         )
+    if state.get("block_reason") == "dispatch_uncertain":
+        return (
+            False,
+            f"Previous CreateConversation outcome for handoff_id={state.get('handoff_id')!r} is uncertain; "
+            "reconcile existing destination before retrying",
+        )
     dest = state.get("destination")
     existing_dest_id = (
         dest.get("id").strip()
@@ -314,6 +366,61 @@ def can_allocate_destination(state: dict[str, Any]) -> tuple[bool, str | None]:
     return True, None
 
 
+def record_dispatch_uncertain(
+    state_path: Path,
+    *,
+    title: str,
+    model: str | None,
+    error: str,
+    archival_authorized: bool,
+    workspace: dict[str, Any],
+    backup_packet_path: str | None,
+    dispatched_packet_sha256: str | None,
+    source_id: str | None,
+    project_id: str | None,
+    chain_id: str,
+    handoff_id: str,
+) -> dict[str, Any]:
+    """Persist an uncertain CreateConversation outcome to prevent blind duplicate retries."""
+    now_iso = utc_now_iso()
+
+    def _updater(current: dict[str, Any]) -> dict[str, Any]:
+        cur_state = current.get("lifecycle_state")
+        if cur_state in {"DISPATCHED", "VISIBLE", "VERIFIED", "ARCHIVED"}:
+            return current
+        _check_locked_identity_conflicts(
+            current,
+            handoff_id=handoff_id,
+            chain_id=chain_id,
+            source_id=source_id,
+            project_id=project_id,
+        )
+        updated = _ensure_v2_scaffold(current, now_iso)
+        updated["handoff_id"] = handoff_id
+        updated["chain_id"] = chain_id
+        updated["source_id"] = source_id
+        updated["project_id"] = project_id
+        updated["backup_packet_path"] = backup_packet_path
+        if dispatched_packet_sha256:
+            updated["dispatched_packet_sha256"] = dispatched_packet_sha256
+        updated["archival_authorized"] = bool(archival_authorized)
+        updated["workspace"] = dict(workspace)
+        updated["lifecycle_state"] = "BLOCKED"
+        updated["block_reason"] = "dispatch_uncertain"
+        updated["blockers"] = [str(error)]
+        updated.pop("dispatch_lease", None)
+        updated["dispatch_uncertain"] = {
+            "title": title,
+            "model": model,
+            "error": str(error),
+            "recorded_at": now_iso,
+        }
+        updated["updated_at"] = now_iso
+        return updated
+
+    return locked_update_json(state_path, _updater)
+
+
 def record_dispatched(
     state_path: Path,
     *,
@@ -327,26 +434,49 @@ def record_dispatched(
     project_id: str | None,
     chain_id: str,
     handoff_id: str,
+    dispatched_packet_sha256: str | None = None,
+    allow_from_uncertain: bool = False,
 ) -> dict[str, Any]:
     """Atomically record conversation creation and transition to DISPATCHED."""
     now_iso = utc_now_iso()
 
     def _updater(current: dict[str, Any]) -> dict[str, Any]:
-        allowed, deny_reason = can_allocate_destination(current)
-        if not allowed:
-            raise ValueError(deny_reason or f"Cannot dispatch handoff_id={handoff_id!r}")
+        _check_locked_identity_conflicts(
+            current,
+            handoff_id=handoff_id,
+            chain_id=chain_id,
+            source_id=source_id,
+            project_id=project_id,
+        )
+        from_uncertain = (
+            allow_from_uncertain
+            and current.get("lifecycle_state") == "BLOCKED"
+            and current.get("block_reason") == "dispatch_uncertain"
+            and not (
+                isinstance(current.get("destination"), dict)
+                and isinstance(current["destination"].get("id"), str)
+                and current["destination"]["id"].strip()
+            )
+        )
+        if not from_uncertain:
+            allowed, deny_reason = can_allocate_destination(current)
+            if not allowed:
+                raise ValueError(deny_reason or f"Cannot dispatch handoff_id={handoff_id!r}")
         updated = _ensure_v2_scaffold(current, now_iso)
         updated["handoff_id"] = handoff_id
         updated["chain_id"] = chain_id
         updated["source_id"] = source_id
         updated["project_id"] = project_id
         updated["backup_packet_path"] = backup_packet_path
+        if dispatched_packet_sha256 is not None:
+            updated["dispatched_packet_sha256"] = dispatched_packet_sha256
         updated["archival_authorized"] = bool(archival_authorized)
         updated["workspace"] = dict(workspace)
         updated["lifecycle_state"] = "DISPATCHED"
         updated["block_reason"] = None
         updated.pop("blockers", None)
         updated.pop("dispatch_lease", None)
+        updated.pop("dispatch_uncertain", None)
         updated["destination"] = {
             "id": destination_id,
             "title": title,
@@ -421,6 +551,9 @@ def record_handshake(
     source: str,
     mismatches: list[str] | None = None,
     reason: str | None = None,
+    expected_destination_id: str | None = None,
+    caller_conversation_id: str | None = None,
+    require_dispatched: bool = False,
 ) -> dict[str, Any]:
     """Atomically record a destination handshake result -> VERIFIED or BLOCKED.
 
@@ -435,9 +568,43 @@ def record_handshake(
     clean_reason = reason.strip() if isinstance(reason, str) and reason.strip() else None
 
     def _updater(current: dict[str, Any]) -> dict[str, Any]:
-        if current.get("lifecycle_state") == "ARCHIVED":
+        cur_lc = current.get("lifecycle_state")
+        if cur_lc == "ARCHIVED":
             raise ValueError("Cannot record handshake on ARCHIVED handoff transaction")
         updated = _ensure_v2_scaffold(current, now_iso)
+        dest_id = (
+            updated["destination"].get("id").strip()
+            if isinstance(updated["destination"].get("id"), str)
+            and updated["destination"].get("id").strip()
+            else None
+        )
+        src_id = (
+            updated.get("source_id").strip()
+            if isinstance(updated.get("source_id"), str) and updated["source_id"].strip()
+            else None
+        )
+        if require_dispatched:
+            if cur_lc == "PREPARED" or dest_id is None:
+                raise ValueError(
+                    "Cannot confirm handshake before a destination conversation is dispatched"
+                )
+        if caller_conversation_id:
+            clean_caller = caller_conversation_id.strip()
+            if src_id and clean_caller == src_id:
+                raise ValueError(
+                    f"Refusing handshake confirm from source conversation {clean_caller!r}"
+                )
+            if dest_id and clean_caller != dest_id:
+                raise ValueError(
+                    f"Caller conversation {clean_caller!r} does not match destination {dest_id!r}"
+                )
+        if expected_destination_id:
+            clean_exp = expected_destination_id.strip()
+            if dest_id and clean_exp != dest_id:
+                raise ValueError(
+                    f"Expected destination {clean_exp!r} does not match persisted destination {dest_id!r}"
+                )
+
         existing_status = updated["handshake"].get("status")
         existing_source = updated["handshake"].get("source")
         if source == "persisted_state" and existing_status in HANDSHAKE_STATUSES:
@@ -468,9 +635,11 @@ def record_handshake(
         elif status == "regression":
             updated["lifecycle_state"] = "BLOCKED"
             updated["block_reason"] = "regression"
+            updated.pop("archival_lease", None)
         else:
             updated["lifecycle_state"] = "BLOCKED"
             updated["block_reason"] = "permissions"
+            updated.pop("archival_lease", None)
 
         updated["updated_at"] = now_iso
         return updated
@@ -531,18 +700,38 @@ def evaluate_closure_gates(
     if dest_id and source_id and dest_id == source_id:
         pre_blockers.append("destination_id must differ from source_id (refusing self-archival)")
 
-    # Gate 3: Backup packet exists and is readable
+    # Gate 3: Backup packet exists, is readable, valid, and matches dispatched snapshot digest
     backup_raw = state.get("backup_packet_path")
-    backup_readable = False
+    expected_sha = state.get("dispatched_packet_sha256")
+    expected_hid = str(state.get("handoff_id") or "").strip()
+    backup_text: str | None = None
     if isinstance(backup_raw, str) and backup_raw.strip():
         bp = Path(backup_raw)
-        if bp.is_file():
+        if not bp.is_symlink() and bp.is_file():
             try:
-                backup_readable = bool(bp.read_text(encoding="utf-8").strip())
+                raw_text = bp.read_text(encoding="utf-8")
+                if raw_text.strip():
+                    backup_text = raw_text
             except (OSError, UnicodeDecodeError):
-                backup_readable = False
-    if not backup_readable:
+                backup_text = None
+    if backup_text is None:
         pre_blockers.append("source backup packet is missing or unreadable")
+    else:
+        if isinstance(expected_sha, str) and expected_sha.strip():
+            if sha256_text(backup_text) != expected_sha.strip():
+                pre_blockers.append("source backup packet digest mismatch (content altered since dispatch)")
+            val_pkt = validate_packet_text(backup_text)
+            if not val_pkt["valid"]:
+                pre_blockers.append("source backup packet failed validation")
+            hdr_hid = parse_packet_header(backup_text).get("handoff id", "").strip()
+            if expected_hid and hdr_hid and hdr_hid != expected_hid:
+                pre_blockers.append(
+                    f"source backup packet handoff_id mismatch ({hdr_hid!r} != {expected_hid!r})"
+                )
+        else:
+            # Legacy/synthetic state without dispatched_packet_sha256: still reject unfilled templates
+            if "[FILL:" in backup_text or "[TODO:" in backup_text or "[TBD:" in backup_text:
+                pre_blockers.append("source backup packet contains unfilled template placeholders")
 
     # Gate 4: Safety & authorization
     for reason in unsafe_reasons or []:
@@ -558,11 +747,105 @@ def evaluate_closure_gates(
     return handshake_ok, pre_blockers, auth_blockers
 
 
+def acquire_archival_lease(
+    state_path: Path,
+    *,
+    authorized_flag: bool,
+    unsafe_reasons: list[str] | None = None,
+    lease_sec: float = 60.0,
+) -> tuple[bool, dict[str, Any], bool, list[str], list[str], str | None]:
+    """Atomically re-verify all 4 closure gates under lock and acquire an archival lease."""
+    now_dt = datetime.now(timezone.utc)
+    now_iso = format_utc_z(now_dt)
+    exp_iso = format_utc_z(now_dt + timedelta(seconds=max(5.0, float(lease_sec))))
+    token = f"arch-{uuid.uuid4().hex[:12]}"
+    result: dict[str, Any] = {
+        "acquired": False,
+        "handshake_ok": False,
+        "pre_blockers": [],
+        "auth_blockers": [],
+        "token": None,
+    }
+
+    def _acquire(current: dict[str, Any]) -> dict[str, Any]:
+        hs_ok, pre_b, auth_b = evaluate_closure_gates(
+            current,
+            authorized_flag=authorized_flag,
+            unsafe_reasons=unsafe_reasons,
+        )
+        result["handshake_ok"] = hs_ok
+        result["pre_blockers"] = list(pre_b)
+        result["auth_blockers"] = list(auth_b)
+        if pre_b or auth_b:
+            return current
+        existing_lease = current.get("archival_lease")
+        if _is_active_lease(existing_lease, now_dt):
+            result["pre_blockers"] = [
+                f"concurrent archival already in progress (pid={existing_lease.get('pid')})"
+            ]
+            return current
+        updated = _ensure_v2_scaffold(current, now_iso)
+        updated["archival_lease"] = {
+            "token": token,
+            "pid": os.getpid(),
+            "acquired_at": now_iso,
+            "expires_at": exp_iso,
+        }
+        updated["updated_at"] = now_iso
+        result["acquired"] = True
+        result["token"] = token
+        return updated
+
+    state = locked_update_json(state_path, _acquire)
+    return (
+        bool(result["acquired"]),
+        state,
+        bool(result["handshake_ok"]),
+        list(result["pre_blockers"]),
+        list(result["auth_blockers"]),
+        result["token"],
+    )
+
+
+def release_archival_lease(
+    state_path: Path,
+    *,
+    token: str | None = None,
+    unknown_outcome: str | None = None,
+) -> None:
+    """Release an archival lease and optionally mark an unknown remote archival outcome."""
+    if not state_path.exists():
+        return
+    now_iso = utc_now_iso()
+
+    def _release(current: dict[str, Any]) -> dict[str, Any]:
+        if not current:
+            return current
+        updated = dict(current)
+        existing_lease = updated.get("archival_lease")
+        if token is None or (
+            isinstance(existing_lease, dict) and existing_lease.get("token") == token
+        ):
+            updated.pop("archival_lease", None)
+        if unknown_outcome:
+            closure = dict(updated.get("closure") or _default_closure())
+            closure["archival_outcome_unknown"] = str(unknown_outcome)
+            updated["closure"] = closure
+        updated["updated_at"] = now_iso
+        return updated
+
+    try:
+        locked_update_json(state_path, _release)
+    except OSError:
+        pass
+
+
 def record_archived(
     state_path: Path,
     *,
     already_archived: bool = False,
     enforce_gates: bool = False,
+    lease_token: str | None = None,
 ) -> dict[str, Any]:
     """Atomically transition a handoff transaction to ARCHIVED after read-back confirmation."""
     del already_archived  # kept for call-site compatibility
@@ -592,11 +875,18 @@ def record_archived(
                 raise ValueError(
                     "Refusing to record ARCHIVED: transaction no longer satisfies archival gates"
                 )
+            if lease_token is not None and cur_lc != "ARCHIVED":
+                cur_lease = updated.get("archival_lease")
+                if not isinstance(cur_lease, dict) or cur_lease.get("token") != lease_token:
+                    raise ValueError(
+                        "Refusing to record ARCHIVED: archival lease was invalidated or superseded"
+                    )
         existing_archived_at = updated["closure"].get("archived_at")
         updated["lifecycle_state"] = "ARCHIVED"
         updated["block_reason"] = None
         updated.pop("blockers", None)
         updated.pop("dispatch_lease", None)
+        updated.pop("archival_lease", None)
         updated["closure"] = {
             "archived_confirmed": True,
             "archived_at": existing_archived_at if existing_archived_at else now_iso,

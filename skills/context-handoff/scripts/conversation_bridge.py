@@ -104,9 +104,16 @@ def _validate_finite_float(value: float, name: str, *, allow_zero: bool = True) 
 class ConversationServiceError(RuntimeError):
     """Raised when ConversationService communication fails or returns an error."""
 
+    def __init__(self, message: str, *, uncertain: bool = False) -> None:
+        super().__init__(message)
+        self.uncertain = bool(uncertain)
+
 
 class PermissionDeniedError(ConversationServiceError):
     """Raised when ConversationService denies access (HTTP 401/403 / permission_denied)."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, uncertain=False)
 
 
 def _is_permission_denied_text(text: str) -> bool:
@@ -148,7 +155,13 @@ class ConversationClient:
         self.timeout = _validate_finite_float(timeout, "timeout", allow_zero=False)
         self.last_list_truncated: bool = False
 
-    def _call(self, method: str, payload: dict[str, Any]) -> dict[str, Any]:
+    def _call(
+        self,
+        method: str,
+        payload: dict[str, Any],
+        *,
+        timeout_sec: float | None = None,
+    ) -> dict[str, Any]:
         if method not in _ALLOWED_METHODS:
             raise ConversationServiceError(
                 f"Disallowed ConversationService method: {method!r}"
@@ -178,13 +191,19 @@ class ConversationClient:
             # Never forward loopback LS requests or x-antigravity-csrf-token to external proxies.
             handlers.insert(0, urllib.request.ProxyHandler({}))
         opener = urllib.request.build_opener(*handlers)
+        effective_timeout = (
+            self.timeout
+            if timeout_sec is None
+            else max(0.05, min(self.timeout, float(timeout_sec)))
+        )
 
         try:
-            with opener.open(req, timeout=self.timeout) as resp:
+            with opener.open(req, timeout=effective_timeout) as resp:
                 raw_bytes = resp.read(_MAX_HTTP_RESPONSE_BYTES + 1)
                 if len(raw_bytes) > _MAX_HTTP_RESPONSE_BYTES:
                     raise ConversationServiceError(
-                        f"{method} response exceeded {_MAX_HTTP_RESPONSE_BYTES} byte limit"
+                        f"{method} response exceeded {_MAX_HTTP_RESPONSE_BYTES} byte limit",
+                        uncertain=True,
                     )
                 raw_resp = raw_bytes.decode("utf-8", errors="replace")
         except urllib.error.HTTPError as exc:
@@ -200,26 +219,36 @@ class ConversationClient:
                     f"{method} permission denied (HTTP {exc.code}): {detail}"
                 ) from exc
             raise ConversationServiceError(
-                f"{method} failed with HTTP {exc.code}: {detail}"
+                f"{method} failed with HTTP {exc.code}: {detail}",
+                uncertain=(exc.code >= 500),
             ) from exc
         except urllib.error.URLError as exc:
             reason = str(exc.reason)
             if _is_permission_denied_text(reason):
                 raise PermissionDeniedError(f"{method} permission denied: {reason}") from exc
-            raise ConversationServiceError(f"{method} connection error: {reason}") from exc
+            is_refused = isinstance(exc.reason, ConnectionRefusedError)
+            raise ConversationServiceError(
+                f"{method} connection error: {reason}",
+                uncertain=(not is_refused),
+            ) from exc
         except (OSError, TimeoutError, http.client.HTTPException, ValueError) as exc:
-            raise ConversationServiceError(f"{method} transport error: {exc}") from exc
+            raise ConversationServiceError(
+                f"{method} transport error: {exc}",
+                uncertain=True,
+            ) from exc
 
         try:
             parsed = json.loads(raw_resp) if raw_resp.strip() else {}
         except json.JSONDecodeError as exc:
             raise ConversationServiceError(
-                f"{method} returned invalid JSON: {exc}"
+                f"{method} returned invalid JSON: {exc}",
+                uncertain=True,
             ) from exc
 
         if not isinstance(parsed, dict):
             raise ConversationServiceError(
-                f"{method} returned non-object JSON response"
+                f"{method} returned non-object JSON response",
+                uncertain=True,
             )
 
         code = str(parsed.get("code", "")).strip().lower()
@@ -227,7 +256,10 @@ class ConversationClient:
         if code in {"permission_denied", "unauthenticated"} or _is_permission_denied_text(msg):
             raise PermissionDeniedError(f"{method} permission denied: {msg or code}")
         if code and code != "ok":
-            raise ConversationServiceError(f"{method} returned error code {code!r}: {msg}")
+            raise ConversationServiceError(
+                f"{method} returned error code {code!r}: {msg}",
+                uncertain=False,
+            )
 
         return parsed
 
@@ -321,10 +353,19 @@ class ConversationClient:
         self.last_list_truncated = truncated
         return results
 
-    def get_conversation(self, conversation_id: str) -> dict[str, Any]:
+    def get_conversation(
+        self,
+        conversation_id: str,
+        *,
+        timeout_sec: float | None = None,
+    ) -> dict[str, Any]:
         """Fetch a single conversation by ID."""
         clean_id = validate_identifier(conversation_id, "conversation_id")
-        resp = self._call("GetConversation", {"conversationId": clean_id})
+        resp = self._call(
+            "GetConversation",
+            {"conversationId": clean_id},
+            timeout_sec=timeout_sec,
+        )
         conv = resp.get("conversation", resp)
         if not isinstance(conv, dict):
             raise ConversationServiceError("GetConversation returned invalid conversation")
@@ -786,7 +827,16 @@ def await_handshake(
         if s_sig != last_state_sig:
             last_state_sig = s_sig
             state = read_json_safe(state_path, default={}) if s_sig is not None else {}
-            cached_persisted = extract_persisted_handshake(state)
+            dest_obj = state.get("destination") if isinstance(state.get("destination"), dict) else {}
+            persisted_dest_id = (
+                dest_obj.get("id").strip()
+                if isinstance(dest_obj.get("id"), str) and dest_obj.get("id").strip()
+                else None
+            )
+            if persisted_dest_id is not None and persisted_dest_id != dest_id:
+                cached_persisted = None
+            else:
+                cached_persisted = extract_persisted_handshake(state)
         if cached_persisted is not None:
             return {
                 "status": str(cached_persisted["status"]),
@@ -818,10 +868,16 @@ def await_handshake(
             )
 
         now = time.monotonic()
+        remaining_before_rpc = deadline - now
+        if remaining_before_rpc <= 0:
+            break
         if client is not None and (now - last_rpc_check) >= rpc_interval:
             last_rpc_check = now
             try:
-                conv = client.get_conversation(dest_id)
+                if isinstance(client, ConversationClient):
+                    conv = client.get_conversation(dest_id, timeout_sec=remaining_before_rpc)
+                else:
+                    conv = client.get_conversation(dest_id)
                 last_rpc_error = None
             except PermissionDeniedError:
                 raise

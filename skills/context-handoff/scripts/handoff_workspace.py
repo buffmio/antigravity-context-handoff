@@ -12,7 +12,7 @@ from typing import Any
 
 GIT_TIMEOUT_SEC = 10.0
 MAX_UNTRACKED_FILES_HASHED = 256
-MAX_UNTRACKED_FILE_BYTES = 1_048_576
+MAX_UNTRACKED_FILE_BYTES = 16 * 1024 * 1024
 _GIT_ENV_STRIP_KEYS = frozenset(
     {
         "GIT_DIR",
@@ -77,24 +77,21 @@ def _run_git_bytes(cwd: Path, git_args: list[str]) -> subprocess.CompletedProces
 
 
 def hash_git_diff(repo_root: Path, *, unborn_head: bool) -> str | None:
-    """Stream-hash `git diff HEAD` (or `--cached` + worktree diff for unborn HEAD) cross-platform."""
+    """Stream-hash index (`--cached`) and worktree diffs separately so index-only changes are caught."""
+    del unborn_head  # `git diff --cached` + `git diff` works uniformly for both unborn and committed HEAD
     if not repo_root.is_dir():
         return None
     diff_cmds = (
-        [
-            ["git", "diff", "--cached", "--no-ext-diff", "--no-textconv"],
-            ["git", "diff", "--no-ext-diff", "--no-textconv"],
-        ]
-        if unborn_head
-        else [["git", "diff", "--no-ext-diff", "--no-textconv", "HEAD"]]
+        ["git", "diff", "--cached", "--no-ext-diff", "--no-textconv"],
+        ["git", "diff", "--no-ext-diff", "--no-textconv"],
     )
-    hasher = hashlib.sha256()
     deadline = time.monotonic() + GIT_TIMEOUT_SEC
     clean_env = _clean_git_env()
+    part_digests: list[tuple[bytes, int]] = []
 
-    for idx, diff_cmd in enumerate(diff_cmds):
-        if idx > 0:
-            hasher.update(b"\x00WORKTREE_DIFF\x00")
+    for diff_cmd in diff_cmds:
+        part_hasher = hashlib.sha256()
+        part_bytes = [0]
         try:
             proc = subprocess.Popen(
                 diff_cmd,
@@ -109,13 +106,14 @@ def hash_git_diff(repo_root: Path, *, unborn_head: bool) -> str | None:
         assert proc.stdout is not None
         read_error: list[BaseException] = []
 
-        def _drain(stream: Any) -> None:
+        def _drain(stream: Any, h: Any = part_hasher, counter: list[int] = part_bytes) -> None:
             try:
                 while True:
                     chunk = stream.read(65_536)
                     if not chunk:
                         break
-                    hasher.update(chunk)
+                    counter[0] += len(chunk)
+                    h.update(chunk)
             except BaseException as exc:  # pragma: no cover - defensive pipe cleanup
                 read_error.append(exc)
 
@@ -141,19 +139,27 @@ def hash_git_diff(repo_root: Path, *, unborn_head: bool) -> str | None:
 
         if rc != 0 or read_error:
             return None
+        part_digests.append((part_hasher.digest(), part_bytes[0]))
 
-    return hasher.hexdigest()
+    if part_digests[0][1] == 0 and part_digests[1][1] == 0:
+        return hashlib.sha256(b"").hexdigest()
+    combined = hashlib.sha256()
+    combined.update(b"CACHED:")
+    combined.update(part_digests[0][0])
+    combined.update(b"\x00WORKTREE:")
+    combined.update(part_digests[1][0])
+    return combined.hexdigest()
 
 
 def _scan_git_status_and_porcelain(
     repo_root: Path,
-) -> tuple[bool, str, str | None, str | None]:
-    """Run one `git status --porcelain -z -uall` to compute dirty summary and content digest."""
+) -> tuple[bool, str, str | None, str | None, bool]:
+    """Run one `git status --porcelain -z -uall` to compute dirty summary, digest, and coverage flag."""
     proc = _run_git_bytes(
         repo_root, ["-c", "core.quotepath=false", "status", "--porcelain", "-z", "-uall"]
     )
     if not proc or proc.returncode != 0:
-        return False, "unknown", None, None
+        return False, "unknown", None, None, False
 
     raw = proc.stdout
     hasher = hashlib.sha256()
@@ -163,6 +169,7 @@ def _scan_git_status_and_porcelain(
     display_lines: list[str] = []
     untracked_hashed = 0
     untracked_truncated = 0
+    coverage_incomplete = False
     entries = raw.split(b"\x00")
     idx = 0
     while idx < len(entries):
@@ -187,6 +194,7 @@ def _scan_git_status_and_porcelain(
             continue
         if untracked_hashed >= MAX_UNTRACKED_FILES_HASHED or time.monotonic() >= deadline:
             untracked_truncated += 1
+            coverage_incomplete = True
             continue
 
         try:
@@ -195,6 +203,7 @@ def _scan_git_status_and_porcelain(
         except (ValueError, OSError):
             hasher.update(b"\x00UNTRACKED:" + rel_bytes + b":unreadable")
             untracked_hashed += 1
+            coverage_incomplete = True
             continue
 
         hasher.update(b"\x00UNTRACKED:" + rel_bytes + b":")
@@ -206,12 +215,32 @@ def _scan_git_status_and_porcelain(
             elif candidate.is_file():
                 size = candidate.stat().st_size
                 if size <= MAX_UNTRACKED_FILE_BYTES:
-                    data = candidate.read_bytes()
-                    hasher.update(f"file:{len(data)}:".encode("ascii") + data)
+                    file_hasher = hashlib.sha256()
+                    total_read = 0
+                    timed_out = False
+                    with open(candidate, "rb") as fh:
+                        while True:
+                            if time.monotonic() >= deadline:
+                                timed_out = True
+                                break
+                            chunk = fh.read(65_536)
+                            if not chunk:
+                                break
+                            total_read += len(chunk)
+                            file_hasher.update(chunk)
+                    if timed_out:
+                        coverage_incomplete = True
+                        hasher.update(f"timeout:{total_read}:{size}".encode("ascii"))
+                    else:
+                        hasher.update(
+                            f"file:{total_read}:".encode("ascii") + file_hasher.digest()
+                        )
                 else:
+                    coverage_incomplete = True
                     hasher.update(f"oversize:{size}".encode("ascii"))
                 untracked_hashed += 1
         except OSError:
+            coverage_incomplete = True
             hasher.update(b"unreadable")
 
     if untracked_truncated > 0:
@@ -226,14 +255,14 @@ def _scan_git_status_and_porcelain(
             preview.append(f"...(+{len(display_lines) - 8} more)")
         dirty_summary = "; ".join(preview)
 
-    return dirty, status_summary, dirty_summary, hasher.hexdigest()
+    return dirty, status_summary, dirty_summary, hasher.hexdigest(), coverage_incomplete
 
 
 def hash_git_porcelain(repo_root: Path) -> str | None:
     """Hash `git status --porcelain -z -uall` plus bounded untracked file/symlink contents."""
     if not repo_root.is_dir():
         return None
-    _, _, _, digest = _scan_git_status_and_porcelain(repo_root)
+    _, _, _, digest, _ = _scan_git_status_and_porcelain(repo_root)
     return digest
 
 
@@ -269,6 +298,7 @@ def _probe_tracked_repo(base_cwd: Path, raw_path: Path) -> dict[str, Any]:
         "status_summary": info["status_summary"],
         "diff_sha256": info["diff_sha256"],
         "porcelain_sha256": info["porcelain_sha256"],
+        **({"coverage_incomplete": True} if info.get("coverage_incomplete") else {}),
     }
 
 
@@ -310,6 +340,7 @@ def detect_workspace_info(
     dirty_summary: str | None = None
     diff_sha256: str | None = None
     porcelain_sha256: str | None = None
+    coverage_incomplete = False
     git_error: str | None = None
 
     if not resolved_cwd.is_dir():
@@ -357,7 +388,7 @@ def detect_workspace_info(
                     if sym_proc and sym_proc.returncode == 0:
                         branch = sym_proc.stdout.strip()
 
-                dirty, status_summary, dirty_summary, porcelain_sha256 = (
+                dirty, status_summary, dirty_summary, porcelain_sha256, coverage_incomplete = (
                     _scan_git_status_and_porcelain(repo_root)
                 )
                 diff_sha256 = hash_git_diff(repo_root, unborn_head=unborn_head)
@@ -432,6 +463,8 @@ def detect_workspace_info(
     }
     if dirty_summary is not None:
         result["dirty_summary"] = dirty_summary
+    if coverage_incomplete:
+        result["coverage_incomplete"] = True
     if git_error is not None:
         result["git_error"] = git_error
     if tracked_repos:
@@ -509,6 +542,14 @@ def _compare_git_fingerprints(
                     f"source fingerprint unavailable (None; observed {obs_digest!r})",
                 )
             )
+
+    if expected.get("coverage_incomplete") is True or observed.get("coverage_incomplete") is True:
+        mismatches.append(
+            _fmt(
+                "workspace_coverage",
+                "incomplete untracked file scan (exceeded file count, size, or time budget); cannot guarantee full parity",
+            )
+        )
 
     return mismatches
 
