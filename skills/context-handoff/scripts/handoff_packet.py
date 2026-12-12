@@ -611,6 +611,169 @@ def validate_packet_text(
     }
 
 
+_BRANCH_HEAD_RE = re.compile(
+    r"^`?(.+?)`?\s*@\s*`?([0-9a-fA-F]{7,40}|unborn-HEAD)`?$"
+)
+_DIFF_HASH_RE = re.compile(r"\bdiff_sha256=([0-9a-fA-F]{7,64})\b")
+_PORCELAIN_HASH_RE = re.compile(r"\bporcelain_sha256=([0-9a-fA-F]{7,64})\b")
+_TRACKED_SUBREPO_RE = re.compile(
+    r"^(.+?)\s*\((.+?)\s*@\s*([0-9a-fA-F]{7,40}|unborn(?:-HEAD)?),\s*([^)]+)\)$"
+)
+
+
+_WS_FIELD_LINE_RE = re.compile(r"^(?:-\s*)?([A-Za-z][A-Za-z0-9 _&-]*?)\s*:\s*(.+?)\s*$")
+
+
+def parse_workspace_section_fields(sections: dict[str, str]) -> dict[str, str]:
+    """Parse unfenced '- Key: Value' fields from the packet's Workspace section."""
+    ws_body = sections.get("Workspace", "")
+    fields: dict[str, str] = {}
+    for line in _strip_fenced_blocks(ws_body).splitlines():
+        m = _WS_FIELD_LINE_RE.match(line.strip())
+        if not m:
+            continue
+        key = re.sub(r"\s+", " ", m.group(1).strip().lower())
+        val = m.group(2).strip()
+        if key not in fields and val:
+            fields[key] = val
+    return fields
+
+
+def verify_packet_workspace_against_live(
+    sections: dict[str, str],
+    ws_info: dict[str, Any],
+    *,
+    portable: bool = False,
+) -> list[str]:
+    """Verify parseable Workspace section fields in an imported packet match live workspace state."""
+    fields = parse_workspace_section_fields(sections)
+    mismatches: list[str] = []
+
+    live_kind = str(ws_info.get("workspace_kind") or "projectless directory").strip().lower()
+    live_is_git = live_kind != "projectless directory"
+    live_cwd_raw = str(ws_info.get("cwd") or "").strip()
+
+    pkt_kind = fields.get("kind", "").strip().lower()
+    if pkt_kind:
+        pkt_is_projectless = pkt_kind.startswith("projectless")
+        if live_is_git and pkt_is_projectless:
+            mismatches.append(f"workspace kind mismatch: packet={pkt_kind!r}, live={live_kind!r}")
+        elif not live_is_git and not pkt_is_projectless:
+            mismatches.append(f"workspace kind mismatch: packet={pkt_kind!r}, live={live_kind!r}")
+
+    pkt_path_raw = fields.get("path", "").strip().strip("`")
+    if not (portable and not live_is_git):
+        if not pkt_path_raw:
+            mismatches.append("workspace Path is missing from imported packet")
+        elif live_cwd_raw:
+            try:
+                pkt_path_res = Path(pkt_path_raw).expanduser().resolve()
+                live_cwd_res = Path(live_cwd_raw).expanduser().resolve()
+                if pkt_path_res != live_cwd_res:
+                    mismatches.append(
+                        f"workspace Path mismatch: packet={str(pkt_path_res)!r}, live={str(live_cwd_res)!r}"
+                    )
+            except OSError:
+                if pkt_path_raw != live_cwd_raw:
+                    mismatches.append(
+                        f"workspace Path mismatch: packet={pkt_path_raw!r}, live={live_cwd_raw!r}"
+                    )
+
+    if live_is_git:
+        pkt_bh = fields.get("branch & head", "").strip()
+        m_bh = _BRANCH_HEAD_RE.match(pkt_bh) if pkt_bh else None
+        if not m_bh:
+            mismatches.append(
+                f"workspace Branch & HEAD {pkt_bh!r} cannot be verified against live git HEAD; "
+                "re-verify workspace fields before importing"
+            )
+        else:
+            pkt_branch = m_bh.group(1).strip()
+            pkt_head = m_bh.group(2).strip()
+            live_branch = str(ws_info.get("branch") or "detached").strip()
+            live_head = str(ws_info.get("head") or "unborn-HEAD").strip()
+            detached_names = {"detached", "head"}
+            if pkt_branch != live_branch and not (
+                pkt_branch.lower() in detached_names and live_branch.lower() in detached_names
+            ):
+                mismatches.append(
+                    f"workspace branch mismatch: packet={pkt_branch!r}, live={live_branch!r}"
+                )
+            if pkt_head == "unborn-HEAD":
+                if live_head != "unborn-HEAD":
+                    mismatches.append(
+                        f"workspace HEAD mismatch: packet='unborn-HEAD', live={live_head!r}"
+                    )
+            elif not live_head.lower().startswith(pkt_head.lower()):
+                mismatches.append(
+                    f"workspace HEAD mismatch: packet={pkt_head!r}, live={live_head!r}"
+                )
+
+        pkt_ws_state = fields.get("working state", "").strip()
+        if pkt_ws_state:
+            ws_state_low = pkt_ws_state.lower()
+            live_dirty = bool(ws_info.get("dirty"))
+            if ws_state_low.startswith("clean") and live_dirty:
+                mismatches.append("workspace working state mismatch: packet='clean', live='dirty'")
+            elif ws_state_low.startswith("dirty") and not live_dirty:
+                mismatches.append("workspace working state mismatch: packet='dirty', live='clean'")
+
+            m_diff = _DIFF_HASH_RE.search(pkt_ws_state)
+            live_diff = str(ws_info.get("diff_sha256") or "").strip()
+            if m_diff and live_diff and not live_diff.lower().startswith(m_diff.group(1).lower()):
+                mismatches.append(
+                    f"workspace diff_sha256 mismatch: packet={m_diff.group(1)!r}, live={live_diff!r}"
+                )
+            m_porc = _PORCELAIN_HASH_RE.search(pkt_ws_state)
+            live_porc = str(ws_info.get("porcelain_sha256") or "").strip()
+            if m_porc and live_porc and not live_porc.lower().startswith(m_porc.group(1).lower()):
+                mismatches.append(
+                    f"workspace porcelain_sha256 mismatch: packet={m_porc.group(1)!r}, live={live_porc!r}"
+                )
+
+    pkt_tracked_raw = fields.get("tracked subrepos", "").strip()
+    if pkt_tracked_raw:
+        live_tracked_map: dict[str, dict[str, Any]] = {}
+        for item in ws_info.get("tracked_repos") or []:
+            if isinstance(item, dict) and isinstance(item.get("path"), str):
+                try:
+                    norm_p = str(Path(item["path"]).expanduser().resolve())
+                except OSError:
+                    norm_p = item["path"].strip()
+                live_tracked_map[norm_p] = item
+        for chunk in [c.strip() for c in pkt_tracked_raw.split(";") if c.strip()]:
+            m_tr = _TRACKED_SUBREPO_RE.match(chunk)
+            if not m_tr:
+                mismatches.append(
+                    f"workspace Tracked subrepos entry {chunk!r} cannot be verified; re-verify before importing"
+                )
+                continue
+            tr_path_raw, tr_branch, tr_head, tr_status = (g.strip() for g in m_tr.groups())
+            try:
+                tr_norm = str(Path(tr_path_raw).expanduser().resolve())
+            except OSError:
+                tr_norm = tr_path_raw
+            live_tr = live_tracked_map.get(tr_norm)
+            if live_tr is None:
+                mismatches.append(f"tracked subrepo {tr_path_raw!r} not present in live tracked_repos")
+                continue
+            live_tr_head = str(live_tr.get("head") or "unborn").strip()
+            if tr_head.startswith("unborn"):
+                if not live_tr_head.startswith("unborn"):
+                    mismatches.append(f"tracked subrepo {tr_path_raw!r} HEAD mismatch")
+            elif not live_tr_head.lower().startswith(tr_head.lower()):
+                mismatches.append(
+                    f"tracked subrepo {tr_path_raw!r} HEAD mismatch: packet={tr_head!r}, live={live_tr_head!r}"
+                )
+            live_tr_dirty = bool(live_tr.get("dirty"))
+            if tr_status.lower().startswith("clean") and live_tr_dirty:
+                mismatches.append(f"tracked subrepo {tr_path_raw!r} working state mismatch (packet clean, live dirty)")
+            elif tr_status.lower().startswith("dirty") and not live_tr_dirty:
+                mismatches.append(f"tracked subrepo {tr_path_raw!r} working state mismatch (packet dirty, live clean)")
+
+    return mismatches
+
+
 def clean_goal_title_line(raw_line: str) -> str:
     """Clean a Markdown goal line for use as a concise conversation title."""
     line = raw_line.strip()

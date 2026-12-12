@@ -191,11 +191,16 @@ class ConversationClient:
             # Never forward loopback LS requests or x-antigravity-csrf-token to external proxies.
             handlers.insert(0, urllib.request.ProxyHandler({}))
         opener = urllib.request.build_opener(*handlers)
-        effective_timeout = (
-            self.timeout
-            if timeout_sec is None
-            else max(0.05, min(self.timeout, float(timeout_sec)))
-        )
+        if timeout_sec is not None:
+            timeout_val = float(timeout_sec)
+            if not math.isfinite(timeout_val) or timeout_val <= 0:
+                raise ConversationServiceError(
+                    f"{method} skipped: remaining timeout budget exhausted",
+                    uncertain=False,
+                )
+            effective_timeout = min(self.timeout, timeout_val)
+        else:
+            effective_timeout = self.timeout
 
         try:
             with opener.open(req, timeout=effective_timeout) as resp:
@@ -871,7 +876,11 @@ def await_handshake(
         remaining_before_rpc = deadline - now
         if remaining_before_rpc <= 0:
             break
-        if client is not None and (now - last_rpc_check) >= rpc_interval:
+        if (
+            client is not None
+            and (now - last_rpc_check) >= rpc_interval
+            and remaining_before_rpc >= 0.005
+        ):
             last_rpc_check = now
             try:
                 if isinstance(client, ConversationClient):

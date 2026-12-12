@@ -212,6 +212,8 @@ def _default_state(now_iso: str) -> dict[str, Any]:
         "transcript_name": None,
         "transcript_dev": None,
         "transcript_ino": None,
+        "transcript_mtime_ns": None,
+        "head_sample_hash": "",
         "tail_sample_hash": "",
         "byte_offset": 0,
         "last_step_index": None,
@@ -350,6 +352,9 @@ def _normalize_state(raw: Any, now_iso: str) -> tuple[dict[str, Any], bool]:
     raw_sig = raw.get("last_call_sig")
     last_call_sig = raw_sig if isinstance(raw_sig, str) else ""
 
+    raw_head_hash = raw.get("head_sample_hash")
+    head_sample_hash = raw_head_hash if isinstance(raw_head_hash, str) else ""
+
     raw_tail_hash = raw.get("tail_sample_hash")
     tail_sample_hash = raw_tail_hash if isinstance(raw_tail_hash, str) else ""
 
@@ -358,6 +363,8 @@ def _normalize_state(raw: Any, now_iso: str) -> tuple[dict[str, Any], bool]:
         "transcript_name": transcript_name,
         "transcript_dev": _non_neg_int(raw.get("transcript_dev")),
         "transcript_ino": _non_neg_int(raw.get("transcript_ino")),
+        "transcript_mtime_ns": _non_neg_int(raw.get("transcript_mtime_ns")),
+        "head_sample_hash": head_sample_hash,
         "tail_sample_hash": tail_sample_hash,
         "byte_offset": _non_neg_int(raw.get("byte_offset")) or 0,
         "last_step_index": _non_neg_int(raw.get("last_step_index")),
@@ -646,6 +653,11 @@ def _is_prunable_handoff_record(
     return updated_dt < cutoff
 
 
+def _is_managed_tmp_file(name: str) -> bool:
+    """Return True only for dot-prefixed atomic temp files created by this plugin."""
+    return name.startswith(".") and name.endswith(".tmp") and len(name) > len("..tmp")
+
+
 def _prune_stale_handoffs(
     data_dir: Path,
     now_dt: datetime,
@@ -669,31 +681,38 @@ def _prune_stale_handoffs(
     except OSError:
         return
 
-    scanned = 0
     pruned = 0
     handoffs_complete = True
     protected_backups: set[Path] = set()
     backup_ref_counts: dict[Path, int] = {}
     candidate_records: list[tuple[Path, Any, Path | None]] = []
-    other_handoff_entries: list[os.DirEntry[str]] = []
 
-    # Pass 1: inspect ALL handoff .json files to build an exact reference protection map
-    # before deleting any state or backup.
+    # Pass 1: inspect handoff .json files using a dedicated budget (never starved by .json.lock
+    # files or backups/) and rotate via .prune_cursor across calls.
+    # Backup deletion (both paired and orphan) is ONLY permitted when ALL .json files were scanned.
     if handoffs_dir is not None:
         try:
             sorted_entries = _list_sorted_dir_entries(handoffs_dir)
         except OSError:
             return
-        for dir_entry in sorted_entries:
-            if scanned >= MAX_PRUNE_SCAN_ENTRIES or time.monotonic() >= deadline:
+        json_entries = [e for e in sorted_entries if e.name.endswith(".json")]
+        other_handoff_entries = [e for e in sorted_entries if not e.name.endswith(".json")]
+
+        handoff_cursor = _read_prune_cursor(handoffs_dir)
+        ordered_json = _rotate_entries_from_cursor(json_entries, handoff_cursor)
+        json_scanned = 0
+        json_truncated = False
+        last_json_name: str | None = None
+
+        for dir_entry in ordered_json:
+            if json_scanned >= MAX_PRUNE_SCAN_ENTRIES or time.monotonic() >= deadline:
+                json_truncated = True
                 handoffs_complete = False
                 break
             try:
                 entry = Path(dir_entry.path)
-                scanned += 1
-                if entry.suffix != ".json":
-                    other_handoff_entries.append(dir_entry)
-                    continue
+                json_scanned += 1
+                last_json_name = dir_entry.name
                 data = read_json_safe(entry, default={})
                 raw_bp = data.get("backup_packet_path") if isinstance(data, dict) else None
                 managed_bp = _resolve_managed_backup_path(backups_dir, raw_bp)
@@ -706,6 +725,8 @@ def _prune_stale_handoffs(
             except OSError:
                 handoffs_complete = False
                 continue
+
+        _write_prune_cursor(handoffs_dir, last_json_name if json_truncated else None)
 
         # Pass 2: delete eligible handoff states after re-verifying under lock;
         # only unlink the explicitly owned backup when Pass 1 completed with full reference visibility.
@@ -756,11 +777,17 @@ def _prune_stale_handoffs(
                     protected_backups.add(managed_bp)
                 continue
 
-        # Clean up orphan locks and stale tmp files inside handoffs_dir
+        # Clean up orphan locks and stale managed dot-prefixed tmp files inside handoffs_dir
+        other_scanned = 0
         for dir_entry in other_handoff_entries:
-            if pruned >= MAX_PRUNE_ENTRIES_PER_CALL or time.monotonic() >= deadline:
+            if (
+                pruned >= MAX_PRUNE_ENTRIES_PER_CALL
+                or other_scanned >= MAX_PRUNE_SCAN_ENTRIES
+                or time.monotonic() >= deadline
+            ):
                 break
             try:
+                other_scanned += 1
                 entry = Path(dir_entry.path)
                 if entry.name.endswith(".json.lock"):
                     paired_json = entry.with_name(entry.name[: -len(".lock")])
@@ -775,7 +802,7 @@ def _prune_stale_handoffs(
                         should_unlink=lambda p=paired_json: not p.exists(),
                     ):
                         pruned += 1
-                elif entry.suffix == ".tmp":
+                elif _is_managed_tmp_file(entry.name):
                     mtime_dt = datetime.fromtimestamp(
                         dir_entry.stat(follow_symlinks=False).st_mtime,
                         tz=timezone.utc,
@@ -786,8 +813,9 @@ def _prune_stale_handoffs(
             except OSError:
                 continue
 
-    # Pass 3: prune stale orphan plugin backups and temp files inside backups_dir.
-    # Only runs when handoffs/ was fully scanned and backups/ is a real non-symlink dir.
+    # Pass 3: prune stale orphan plugin backups and managed temp files inside backups_dir
+    # using a dedicated scan budget. Only runs when handoffs/ was fully scanned with complete
+    # reference visibility and backups/ is a real non-symlink dir.
     if handoffs_complete and backups_dir is not None:
         try:
             sorted_backups = _list_sorted_dir_entries(backups_dir)
@@ -795,21 +823,29 @@ def _prune_stale_handoffs(
             return
         cursor = _read_prune_cursor(backups_dir)
         ordered_backups = _rotate_entries_from_cursor(sorted_backups, cursor)
+        backups_scanned = 0
         backups_truncated = False
         last_backup_name: str | None = None
 
         for dir_entry in ordered_backups:
             if (
                 pruned >= MAX_PRUNE_ENTRIES_PER_CALL
-                or scanned >= MAX_PRUNE_SCAN_ENTRIES
+                or backups_scanned >= MAX_PRUNE_SCAN_ENTRIES
                 or time.monotonic() >= deadline
             ):
                 backups_truncated = True
                 break
             try:
-                entry = Path(dir_entry.path)
-                scanned += 1
+                backups_scanned += 1
                 last_backup_name = dir_entry.name
+                if dir_entry.is_symlink():
+                    continue
+                entry = Path(dir_entry.path)
+                resolved_entry = entry.resolve()
+                if resolved_entry.parent != backups_dir:
+                    continue
+                if resolved_entry in protected_backups:
+                    continue
                 mtime_dt = datetime.fromtimestamp(
                     dir_entry.stat(follow_symlinks=False).st_mtime,
                     tz=timezone.utc,
@@ -817,16 +853,13 @@ def _prune_stale_handoffs(
                 if mtime_dt >= cutoff:
                     continue
                 if entry.suffix == ".md":
-                    resolved_entry = entry.resolve()
-                    if resolved_entry in protected_backups:
-                        continue
                     if handoffs_dir is not None and (handoffs_dir / f"{entry.stem}.json").exists():
                         continue
                     if not _is_plugin_handoff_packet_file(entry):
                         continue
                     entry.unlink(missing_ok=True)
                     pruned += 1
-                elif entry.suffix == ".tmp":
+                elif _is_managed_tmp_file(entry.name):
                     entry.unlink(missing_ok=True)
                     pruned += 1
             except OSError:
@@ -909,6 +942,8 @@ def _reset_derived_scan_state(state: dict[str, Any]) -> None:
     state["post_compaction_rereads"] = 0
     state["transcript_dev"] = None
     state["transcript_ino"] = None
+    state["transcript_mtime_ns"] = None
+    state["head_sample_hash"] = ""
     state["tail_sample_hash"] = ""
 
 
@@ -968,9 +1003,12 @@ def _read_transcript_entries(
             file_size = fstat.st_size
             cur_dev = int(fstat.st_dev)
             cur_ino = int(fstat.st_ino)
+            cur_mtime_ns = int(fstat.st_mtime_ns)
             byte_offset = state["byte_offset"]
             prev_dev = state.get("transcript_dev")
             prev_ino = state.get("transcript_ino")
+            prev_mtime_ns = state.get("transcript_mtime_ns")
+            prev_head_hash = state.get("head_sample_hash") or ""
             prev_tail_hash = state.get("tail_sample_hash") or ""
 
             replaced_or_rewritten = False
@@ -983,13 +1021,27 @@ def _read_transcript_entries(
                     and (cur_dev != prev_dev or cur_ino != prev_ino)
                 ):
                     replaced_or_rewritten = True
-                elif prev_tail_hash:
-                    sample_start = max(0, byte_offset - 256)
-                    handle.seek(sample_start)
-                    sample_bytes = handle.read(byte_offset - sample_start)
-                    cur_tail_hash = hashlib.sha256(sample_bytes).hexdigest()[:16]
-                    if cur_tail_hash != prev_tail_hash:
-                        replaced_or_rewritten = True
+                elif (
+                    file_size == byte_offset
+                    and prev_mtime_ns is not None
+                    and cur_mtime_ns != prev_mtime_ns
+                ):
+                    replaced_or_rewritten = True
+                else:
+                    if prev_head_hash:
+                        handle.seek(0)
+                        cur_head_hash = hashlib.sha256(
+                            handle.read(min(256, byte_offset))
+                        ).hexdigest()[:16]
+                        if cur_head_hash != prev_head_hash:
+                            replaced_or_rewritten = True
+                    if not replaced_or_rewritten and prev_tail_hash:
+                        sample_start = max(0, byte_offset - 256)
+                        handle.seek(sample_start)
+                        sample_bytes = handle.read(byte_offset - sample_start)
+                        cur_tail_hash = hashlib.sha256(sample_bytes).hexdigest()[:16]
+                        if cur_tail_hash != prev_tail_hash:
+                            replaced_or_rewritten = True
 
             if replaced_or_rewritten:
                 byte_offset = 0
@@ -998,6 +1050,7 @@ def _read_transcript_entries(
 
             state["transcript_dev"] = cur_dev
             state["transcript_ino"] = cur_ino
+            state["transcript_mtime_ns"] = cur_mtime_ns
 
             if file_size == byte_offset:
                 return [], not bool(state.get("skip_to_newline"))
@@ -1016,6 +1069,10 @@ def _read_transcript_entries(
                     new_offset = byte_offset + consumed
                     state["byte_offset"] = new_offset
                     if new_offset > 0:
+                        handle.seek(0)
+                        state["head_sample_hash"] = hashlib.sha256(
+                            handle.read(min(256, new_offset))
+                        ).hexdigest()[:16]
                         s_start = max(0, new_offset - 256)
                         handle.seek(s_start)
                         state["tail_sample_hash"] = hashlib.sha256(
@@ -1062,6 +1119,10 @@ def _read_transcript_entries(
             new_offset = byte_offset + consumed
             state["byte_offset"] = new_offset
             if new_offset > 0:
+                handle.seek(0)
+                state["head_sample_hash"] = hashlib.sha256(
+                    handle.read(min(256, new_offset))
+                ).hexdigest()[:16]
                 s_start = max(0, new_offset - 256)
                 handle.seek(s_start)
                 state["tail_sample_hash"] = hashlib.sha256(

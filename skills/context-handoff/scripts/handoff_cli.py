@@ -7,7 +7,6 @@ import argparse
 import json
 import os
 import sys
-import tempfile
 import uuid
 from pathlib import Path
 from typing import Any
@@ -51,6 +50,7 @@ from handoff_packet import (  # noqa: E402
     normalize_handoff_title,
     parse_packet_header,
     validate_packet_text,
+    verify_packet_workspace_against_live,
 )
 from handoff_state import (  # noqa: E402
     acquire_archival_lease,
@@ -64,6 +64,7 @@ from handoff_state import (  # noqa: E402
     record_dispatch_uncertain,
     record_dispatched,
     record_handshake,
+    record_remote_archival_reconciliation,
     record_visibility,
     release_archival_lease,
     release_dispatch_lease,
@@ -156,8 +157,13 @@ def _check_header_and_archival_conflicts(
     file_archival = extract_source_archival(sections)
     if args.archival_authorized and file_archival == "not-authorized":
         return "Explicit --archival-authorized conflicts with packet Source archival: not-authorized"
+    persisted_has_bound_source = bool(
+        isinstance(persisted_state, dict)
+        and _clean_opt(persisted_state.get("source_id")) is not None
+    )
     if (
         isinstance(persisted_state, dict)
+        and persisted_has_bound_source
         and persisted_state.get("archival_authorized") is True
         and file_archival == "not-authorized"
     ):
@@ -170,26 +176,57 @@ def _check_header_and_archival_conflicts(
     return None
 
 
-def _atomic_write_private_snapshot(path: Path, text: str) -> None:
-    """Atomically write UTF-8 text to a private (0600) non-symlink snapshot path."""
-    if path.is_symlink():
-        raise OSError(f"Refusing to overwrite symlink snapshot path: {path}")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    tmp_path = Path(tmp_name)
-    try:
+def _create_exclusive_managed_snapshot(
+    data_dir: Path,
+    handoff_id: str,
+    text: str,
+    ws_info: dict[str, Any],
+) -> Path:
+    """Create a private (0600) exclusive snapshot inside validated data_dir/backups without overwriting."""
+    if data_dir.is_symlink():
+        raise OSError(f"Refusing to write snapshot under symlink data_dir: {data_dir}")
+    backups_dir = data_dir / "backups"
+    if backups_dir.is_symlink():
+        raise OSError(f"Refusing to write snapshot into symlink backups dir: {backups_dir}")
+    backups_dir.mkdir(parents=True, exist_ok=True)
+    if backups_dir.is_symlink() or not backups_dir.is_dir():
+        raise OSError(f"Invalid managed backups directory: {backups_dir}")
+
+    resolved_data = data_dir.resolve()
+    resolved_backups = backups_dir.resolve()
+    if not resolved_backups.is_relative_to(resolved_data):
+        raise OSError(f"Managed backups directory escaped data_dir: {resolved_backups}")
+
+    repo_err = _check_backup_outside_repos(resolved_backups / f"{handoff_id}.md", ws_info)
+    if repo_err:
+        raise ValueError(repo_err)
+
+    open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    for attempt in range(16):
+        name = f"{handoff_id}.md" if attempt == 0 else f"{handoff_id}-{uuid.uuid4().hex[:8]}.md"
+        candidate = resolved_backups / name
+        if os.path.lexists(str(candidate)):
+            continue
+        if str(candidate) in text:
+            raise ValueError("Packet text must not leak the source-side backup packet path")
         try:
-            os.fchmod(fd, 0o600)
-        except OSError:
-            pass
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        tmp_path.replace(path)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
+            fd = os.open(str(candidate), open_flags, 0o600)
+        except FileExistsError:
+            continue
+        try:
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
+            return candidate
+        except BaseException:
+            candidate.unlink(missing_ok=True)
+            raise
+    raise OSError(f"Failed to allocate unique snapshot path for handoff_id={handoff_id!r}")
 
 
 def _check_backup_outside_repos(backup_path: Path, ws_info: dict[str, Any]) -> str | None:
@@ -489,6 +526,7 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
 
     from_file_text: str | None = None
     file_header: dict[str, str] = {}
+    file_sections: dict[str, str] | None = None
     if args.from_file:
         src_path = Path(args.from_file).expanduser()
         if not src_path.is_file():
@@ -507,10 +545,11 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
                    "warnings": val_res["warnings"], "packet_path": val_res["packet_path"]})
             return 1
         file_header = parse_packet_header(from_file_text)
+        file_sections = val_res["sections"]
         conflict = _check_header_and_archival_conflicts(
             args=args,
             header=file_header,
-            sections=val_res["sections"],
+            sections=file_sections,
             effective_archival=bool(args.archival_authorized),
             require_packet_archival_match=False,
         )
@@ -551,6 +590,13 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
     except ValueError as exc:
         return _error("prepare", str(exc))
 
+    archival_authorized = bool(args.archival_authorized)
+    if archival_authorized and source_id is None:
+        return _error(
+            "prepare",
+            "--archival-authorized requires a known --source-id (or ANTIGRAVITY_CONVERSATION_ID)",
+        )
+
     ws_roots = [Path(r) for r in args.workspace_root] if args.workspace_root else None
     track_repos = [Path(r) for r in args.track_repo] if args.track_repo else None
     ws_info = detect_workspace_info(
@@ -559,6 +605,19 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
         portable_projectless=args.portable_projectless,
         track_repos=track_repos,
     )
+    if file_sections is not None:
+        ws_body_mismatches = verify_packet_workspace_against_live(
+            file_sections,
+            ws_info,
+            portable=bool(args.portable_projectless),
+        )
+        if ws_body_mismatches:
+            return _error(
+                "prepare",
+                f"Imported packet Workspace section does not match live workspace: "
+                f"{'; '.join(ws_body_mismatches)}. Refresh Workspace fields before importing.",
+                extra={"mismatches": ws_body_mismatches},
+            )
     backup_path = Path(args.output).expanduser().resolve() if args.output else (data_dir / "backups" / f"{handoff_id}.md").resolve()
 
     repo_guard_err = _check_backup_outside_repos(backup_path, ws_info)
@@ -572,7 +631,6 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
         source_id=source_id, transcript_arg=args.transcript, data_dir=data_dir, app_dir=app_dir,
     )
     now_iso = utc_now_iso()
-    archival_authorized = bool(args.archival_authorized)
     packet_text = (
         from_file_text
         if from_file_text is not None
@@ -665,9 +723,36 @@ def _observe_and_persist_handshake(
         data_dir=data_dir, app_data_dir=app_dir,
         timeout_sec=timeout_sec, poll_interval=poll_interval,
     )
+    state = read_json_safe(state_path, default={}) if state_path.exists() else {}
+    cur_lc = state.get("lifecycle_state") if isinstance(state, dict) else None
+    dest_obj = state.get("destination") if isinstance(state.get("destination"), dict) else {}
+    persisted_dest_id = _clean_opt(dest_obj.get("id"))
+    has_persisted_dest = bool(
+        state and cur_lc != "PREPARED" and persisted_dest_id == destination_id
+    )
+
+    if res["status"] == "verified" and not bool(res.get("permissions_verified")):
+        pending_res = dict(res)
+        pending_res["status"] = "pending-verification"
+        pending_res["permissions_verified"] = False
+        pending_res["reason"] = (
+            res.get("reason")
+            or "observed handshake marker text without confirmed destination permissions"
+        )
+        return pending_res, cur_lc
+
+    if not has_persisted_dest:
+        if state and res["status"] == "verified":
+            pending_res = dict(res)
+            pending_res["status"] = "pending-verification"
+            pending_res["permissions_verified"] = False
+            pending_res["reason"] = (
+                "cannot verify handshake before a destination conversation is persisted"
+            )
+            return pending_res, cur_lc
+        return res, cur_lc
+
     if res["status"] in HANDSHAKE_STATUSES and res["source"] != "persisted_state":
-        if not state_path.exists():
-            return res, None
         persist_source = "transcript_confirm" if res["source"] == "confirm" else res["source"]
         updated = record_handshake(
             state_path,
@@ -677,9 +762,10 @@ def _observe_and_persist_handshake(
             mismatches=res.get("mismatches"),
             reason=res.get("reason"),
             expected_destination_id=destination_id,
+            require_dispatched=True,
         )
         return res, updated["lifecycle_state"]
-    return res, read_json_safe(state_path, default={}).get("lifecycle_state")
+    return res, cur_lc
 
 
 def _load_dispatch_packet(
@@ -813,40 +899,9 @@ def _allocate_new_destination(
     dispatched_sha256 = sha256_text(packet_text)
     resolved_input_pkt = str(packet_path.resolve())
     existing_bp_raw = _clean_opt(state.get("backup_packet_path"))
-    snapshot_path = (data_dir / "backups" / f"{handoff_id}.md").resolve()
-    for leaked_cand in (resolved_input_pkt, existing_bp_raw, str(snapshot_path)):
+    for leaked_cand in (resolved_input_pkt, existing_bp_raw):
         if leaked_cand and leaked_cand.strip() in packet_text:
             return _error("dispatch", "Packet text must not leak the source-side backup packet path")
-
-    backup_path = existing_bp_raw or str(snapshot_path)
-
-    needs_snapshot_write = True
-    if existing_bp_raw:
-        existing_bp = Path(existing_bp_raw).expanduser()
-        try:
-            if (
-                not existing_bp.is_symlink()
-                and existing_bp.is_file()
-                and existing_bp.read_text(encoding="utf-8") == packet_text
-            ):
-                backup_path = str(existing_bp.resolve())
-                needs_snapshot_write = False
-        except (OSError, UnicodeDecodeError):
-            needs_snapshot_write = True
-
-    if needs_snapshot_write:
-        repo_err = _check_backup_outside_repos(snapshot_path, ws_info)
-        if repo_err:
-            return _error("dispatch", repo_err)
-        try:
-            _atomic_write_private_snapshot(snapshot_path, packet_text)
-        except OSError as exc:
-            return _error("dispatch", f"Failed to write dispatched packet snapshot: {exc}")
-        backup_path = str(snapshot_path)
-
-    resolved_backup = Path(backup_path).expanduser().resolve()
-    if backup_path.strip() in packet_text or str(resolved_backup) in packet_text:
-        return _error("dispatch", "Packet text must not leak the source-side backup packet path")
 
     dest_model = _clean_opt(args.model)
     if dest_model is None and isinstance(state.get("usage_snapshot"), dict):
@@ -867,7 +922,7 @@ def _allocate_new_destination(
     )
 
     try:
-        acquire_dispatch_lease(
+        locked_state = acquire_dispatch_lease(
             state_path,
             handoff_id=handoff_id,
             expected_identity={
@@ -884,6 +939,38 @@ def _allocate_new_destination(
             extra={"handoff_id": handoff_id, "lifecycle_state": state.get("lifecycle_state")},
         )
 
+    locked_bp_raw = _clean_opt(locked_state.get("backup_packet_path")) or existing_bp_raw
+    backup_path: str | None = None
+    created_snapshot: Path | None = None
+    if locked_bp_raw:
+        existing_bp = Path(locked_bp_raw).expanduser()
+        try:
+            if (
+                not existing_bp.is_symlink()
+                and existing_bp.is_file()
+                and existing_bp.read_text(encoding="utf-8") == packet_text
+            ):
+                backup_path = str(existing_bp.resolve())
+        except (OSError, UnicodeDecodeError):
+            backup_path = None
+
+    if backup_path is None:
+        try:
+            created_snapshot = _create_exclusive_managed_snapshot(
+                data_dir, handoff_id, packet_text, ws_info
+            )
+            backup_path = str(created_snapshot)
+        except (ValueError, OSError) as exc:
+            release_dispatch_lease(state_path)
+            return _error("dispatch", f"Failed to write dispatched packet snapshot: {exc}")
+
+    resolved_backup = Path(backup_path).expanduser().resolve()
+    if backup_path.strip() in packet_text or str(resolved_backup) in packet_text:
+        if created_snapshot is not None:
+            created_snapshot.unlink(missing_ok=True)
+        release_dispatch_lease(state_path)
+        return _error("dispatch", "Packet text must not leak the source-side backup packet path")
+
     client = ConversationClient(address=args.ls_address, csrf_token=args.csrf_token)
     try:
         conv = client.create_conversation(
@@ -893,6 +980,8 @@ def _allocate_new_destination(
             model=dest_model,
         )
     except PermissionDeniedError as exc:
+        if created_snapshot is not None:
+            created_snapshot.unlink(missing_ok=True)
         release_dispatch_lease(state_path)
         try:
             record_blocked(state_path, block_reason="permissions", blockers=[str(exc)], extra_top=base_meta)
@@ -930,6 +1019,8 @@ def _allocate_new_destination(
                 "error": str(exc), "packet": packet_text,
             })
             return 1
+        if created_snapshot is not None:
+            created_snapshot.unlink(missing_ok=True)
         release_dispatch_lease(state_path)
         _emit({
             "command": "dispatch", "handoff_id": handoff_id, "chain_id": chain_id,
@@ -996,7 +1087,14 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             validate_identifier(_clean_opt(args.source_id) or "", "source_id")
         except ValueError as exc:
             return _error("dispatch", str(exc))
-    archival_authorized = bool(args.archival_authorized or state.get("archival_authorized", False))
+    persisted_source_id = _clean_opt(state.get("source_id"))
+    persisted_auth_src = _clean_opt(state.get("archival_authorized_source_id"))
+    persisted_archival = bool(
+        state.get("archival_authorized") is True
+        and persisted_source_id is not None
+        and (persisted_auth_src is None or persisted_auth_src == persisted_source_id)
+    )
+    archival_authorized = bool(args.archival_authorized or persisted_archival)
     conflict = _check_header_and_archival_conflicts(
         args=args,
         header=header,
@@ -1045,6 +1143,12 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
     except ValueError as exc:
         return _error("dispatch", str(exc))
 
+    if archival_authorized and source_id is None:
+        return _error(
+            "dispatch",
+            "--archival-authorized requires a known --source-id (or ANTIGRAVITY_CONVERSATION_ID)",
+        )
+
     if reconcile_uncertain:
         unc_meta = state.get("dispatch_uncertain") if isinstance(state.get("dispatch_uncertain"), dict) else {}
         expected_title = _clean_opt(unc_meta.get("title")) or normalize_handoff_title(args.title, val_res["sections"])
@@ -1063,35 +1167,38 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             return 1
 
         handoff_tag = f"handoff:{handoff_id}"
+        list_truncated = bool(getattr(client, "last_list_truncated", False))
         tag_matches: list[str] = []
-        title_matches: list[str] = []
-        for conv_item in convs:
-            if not isinstance(conv_item, dict):
-                continue
-            cid = _clean_opt(conv_item.get("id"))
-            if not cid or cid == source_id:
-                continue
-            tags = conv_item.get("tags")
-            if isinstance(tags, list) and handoff_tag in tags:
+        if not list_truncated:
+            for conv_item in convs:
+                if not isinstance(conv_item, dict):
+                    continue
+                cid = _clean_opt(conv_item.get("id"))
+                if not cid or cid == source_id:
+                    continue
+                tags = conv_item.get("tags")
+                if not isinstance(tags, list) or handoff_tag not in tags:
+                    continue
+                if any(
+                    isinstance(t, str) and t.startswith("handoff:") and t != handoff_tag
+                    for t in tags
+                ):
+                    continue
+                meta_obj = conv_item.get("metadata") if isinstance(conv_item.get("metadata"), dict) else {}
+                cfg_obj = conv_item.get("config") if isinstance(conv_item.get("config"), dict) else {}
+                c_proj = (
+                    _clean_opt(meta_obj.get("projectId"))
+                    or _clean_opt(cfg_obj.get("projectId"))
+                    or _clean_opt(conv_item.get("projectId"))
+                )
+                if project_id is not None and c_proj is not None and c_proj != project_id:
+                    continue
                 tag_matches.append(cid)
-                continue
-            ann = conv_item.get("annotations") if isinstance(conv_item.get("annotations"), dict) else {}
-            meta_obj = conv_item.get("metadata") if isinstance(conv_item.get("metadata"), dict) else {}
-            cfg_obj = conv_item.get("config") if isinstance(conv_item.get("config"), dict) else {}
-            c_title = _clean_opt(ann.get("title")) or _clean_opt(conv_item.get("title"))
-            c_proj = (
-                _clean_opt(meta_obj.get("projectId"))
-                or _clean_opt(cfg_obj.get("projectId"))
-                or _clean_opt(conv_item.get("projectId"))
-            )
-            if c_title == expected_title and (project_id is None or c_proj == project_id):
-                title_matches.append(cid)
 
-        candidates = tag_matches if tag_matches else title_matches
-        if len(candidates) != 1:
+        if list_truncated or len(tag_matches) != 1:
             detail = (
-                f"Cannot safely auto-retry after uncertain CreateConversation outcome "
-                f"(found {len(candidates)} matching conversations, list_truncated={client.last_list_truncated}); "
+                f"Cannot safely reconcile uncertain CreateConversation outcome "
+                f"(exact_tag_matches={len(tag_matches)}, list_truncated={list_truncated}); "
                 "inspect existing conversations manually or create a new handoff_id."
             )
             _emit({
@@ -1102,7 +1209,7 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             })
             return 1
 
-        dest_id = candidates[0]
+        dest_id = tag_matches[0]
         title = expected_title
         try:
             record_dispatched(
@@ -1209,7 +1316,7 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         if hs_lifecycle is not None:
             payload["lifecycle_state"] = hs_lifecycle
         _emit(payload)
-        return 0 if hs_res["status"] == "verified" else 1
+        return 0 if (hs_res.get("status") == "verified" and hs_res.get("permissions_verified") is True) else 1
 
     _emit(payload)
     return 0
@@ -1254,6 +1361,19 @@ def _cmd_confirm(args: argparse.Namespace) -> int:
     cwd, ws_roots, portable, track_repos = _resolve_workspace_options(args, expected_ws)
     observed_ws = detect_workspace_info(cwd, ws_roots, portable_projectless=portable, track_repos=track_repos)
     mismatches = compare_workspace(expected_ws, observed_ws, portable=portable)
+
+    if not caller_conv_id:
+        _emit({
+            "command": "confirm", "handoff_id": handoff_id,
+            "status": "pending-verification",
+            "marker": HANDSHAKE_STATUS_TO_MARKER["needs-compatible-permissions"],
+            "lifecycle_state": state.get("lifecycle_state"),
+            "permissions_verified": False,
+            "matched": len(mismatches) == 0, "mismatches": mismatches,
+            "reason": args.reason or "destination conversation identity unverified (ANTIGRAVITY_CONVERSATION_ID is not set)",
+            "portable_projectless": portable, "observed_workspace": observed_ws,
+        })
+        return 1
 
     if mismatches:
         status, perms_ok, reason = "regression", False, (args.reason or "; ".join(mismatches))
@@ -1333,8 +1453,13 @@ def _cmd_await_handshake(args: argparse.Namespace) -> int:
     except (ValueError, OSError) as exc:
         return _error("await-handshake", str(exc))
 
-    _emit({"command": "await-handshake", **res, "lifecycle_state": lifecycle_state, "verified": res["status"] == "verified"})
-    return 0 if res["status"] == "verified" else 1
+    is_verified = bool(
+        res.get("status") == "verified"
+        and res.get("permissions_verified") is True
+        and (not state_path.exists() or lifecycle_state in {"VERIFIED", "ARCHIVED"})
+    )
+    _emit({"command": "await-handshake", **res, "lifecycle_state": lifecycle_state, "verified": is_verified})
+    return 0 if is_verified else 1
 
 
 def _cleanup_source_session_state(data_dir: Path, source_id: str) -> bool:
@@ -1403,6 +1528,22 @@ def _cmd_close_source(args: argparse.Namespace) -> int:
                     lease_token=lease_token,
                 )
             except (ValueError, OSError) as exc:
+                if not already_archived and lease_token is not None:
+                    try:
+                        rec_state = record_remote_archival_reconciliation(state_path, error=str(exc))
+                        _emit({
+                            "command": "close-source", "handoff_id": handoff_id,
+                            "source_id": source_id, "destination_id": dest_id,
+                            "archived_confirmed": False,
+                            "remote_archived_confirmed": True,
+                            "decision": "remote-archived-reconciliation-required",
+                            "status_marker": None,
+                            "lifecycle_state": rec_state.get("lifecycle_state"),
+                            "error": str(exc),
+                        })
+                        return 1
+                    except OSError:
+                        pass
                 return _error("close-source", str(exc))
         cleaned = _cleanup_source_session_state(data_dir, source_id)
         out: dict[str, Any] = {

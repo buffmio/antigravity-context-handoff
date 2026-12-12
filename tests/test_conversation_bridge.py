@@ -1337,7 +1337,7 @@ class TestHandoffTransactionE2E(unittest.TestCase):
                         str(repo),
                         "--permissions-verified",
                     ],
-                    env_overrides=self.env,
+                    env_overrides={**self.env, "ANTIGRAVITY_CONVERSATION_ID": dest_id},
                 )
             )
 
@@ -1445,6 +1445,7 @@ class TestHandoffTransactionE2E(unittest.TestCase):
                     default={},
                 )
                 if st.get("lifecycle_state") == "VISIBLE":
+                    wt_dest_id = st.get("destination", {}).get("id")
                     _run_cli(
                         [
                             "confirm",
@@ -1454,7 +1455,7 @@ class TestHandoffTransactionE2E(unittest.TestCase):
                             str(wt),
                             "--permissions-verified",
                         ],
-                        env_overrides=self.env,
+                        env_overrides={**self.env, "ANTIGRAVITY_CONVERSATION_ID": wt_dest_id},
                     )
                     return
                 time.sleep(0.03)
@@ -1636,7 +1637,7 @@ class TestHandoffTransactionE2E(unittest.TestCase):
                 "--reason",
                 "sentinel failed",
             ],
-            env_overrides=self.env,
+            env_overrides={**self.env, "ANTIGRAVITY_CONVERSATION_ID": first_dest_id},
         )
         self.assertEqual(c_cf_reg, 1)
 

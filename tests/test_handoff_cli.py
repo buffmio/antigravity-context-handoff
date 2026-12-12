@@ -1831,7 +1831,7 @@ class TestHandoffCli(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             repo = root / "repo"
-            _init_git_repo(repo)
+            repo_head = _init_git_repo(repo)
             data_dir = root / "plugin_data"
             app_dir = root / "app_data"
 
@@ -1854,9 +1854,15 @@ class TestHandoffCli(unittest.TestCase):
             self.assertEqual(c_in, 1)
             self.assertIn("outside git repository", e_in)
 
-            # 2. --from-file with valid packet
+            # 2. --from-file with valid packet matching live workspace
             draft = root / "draft.md"
-            draft.write_text(_make_valid_packet(), encoding="utf-8")
+            draft.write_text(
+                _make_valid_packet(path=str(repo)).replace(
+                    "- Branch & HEAD: main @ 1e94575",
+                    f"- Branch & HEAD: main @ {repo_head}",
+                ),
+                encoding="utf-8",
+            )
             c_ff, o_ff, e_ff = _run_cli(
                 [
                     "prepare",
@@ -2514,7 +2520,7 @@ class TestHandoffCli(unittest.TestCase):
             self.assertEqual(c_ubad, 1)
             self.assertFalse(json.loads(o_ubad)["valid"])
 
-            # await-handshake persists non-persisted_state transcript marker into state v2
+            # await-handshake persists verified deterministic confirm transcript output into dispatched state v2
             state_path = handoff_core.handoff_state_path(data_dir, "hoff-aw-1")
             handoff_state.init_prepared_state(
                 state_path,
@@ -2526,10 +2532,55 @@ class TestHandoffCli(unittest.TestCase):
                 archival_authorized=False,
                 workspace={"cwd": str(root)},
             )
+            handoff_state.record_dispatched(
+                state_path,
+                destination_id="dest-aw-1",
+                title="Handoff: await test",
+                model=None,
+                archival_authorized=False,
+                workspace={"cwd": str(root)},
+                backup_packet_path=str(pkt),
+                source_id="src-aw",
+                project_id="proj-aw",
+                chain_id="c-aw",
+                handoff_id="hoff-aw-1",
+            )
             dest_tx = app_dir / "brain" / "dest-aw-1" / ".system_generated" / "logs" / "transcript.jsonl"
             dest_tx.parent.mkdir(parents=True, exist_ok=True)
             dest_tx.write_text(
-                json.dumps({"step_index": 0, "type": "PLANNER_RESPONSE", "content": "HANDOFF VERIFIED\n"}) + "\n",
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "step_index": 0,
+                                "type": "PLANNER_RESPONSE",
+                                "tool_calls": [
+                                    {
+                                        "name": "run_command",
+                                        "args": {"CommandLine": "python3 handoff_cli.py confirm --handoff-id hoff-aw-1 --permissions-verified"},
+                                    }
+                                ],
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "step_index": 1,
+                                "type": "GENERIC",
+                                "content": "Command exited with code 0\n\nCommand output:\n"
+                                + json.dumps(
+                                    {
+                                        "command": "confirm",
+                                        "handoff_id": "hoff-aw-1",
+                                        "status": "verified",
+                                        "permissions_verified": True,
+                                    }
+                                ),
+                            }
+                        ),
+                        json.dumps({"step_index": 2, "type": "PLANNER_RESPONSE", "content": "HANDOFF VERIFIED\n"}),
+                    ]
+                )
+                + "\n",
                 encoding="utf-8",
             )
             c_aw, o_aw, e_aw = _run_cli(

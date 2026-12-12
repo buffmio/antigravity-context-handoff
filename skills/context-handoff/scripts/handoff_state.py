@@ -117,6 +117,8 @@ def _ensure_v2_scaffold(
         base["parent_handoff_id"] = current["parent_handoff_id"].strip()
     if type(current.get("chain_hop")) is int and current["chain_hop"] >= 1:
         base["chain_hop"] = current["chain_hop"]
+    if isinstance(current.get("archival_authorized_source_id"), str) and current["archival_authorized_source_id"].strip():
+        base["archival_authorized_source_id"] = current["archival_authorized_source_id"].strip()
     if isinstance(current.get("dispatch_lease"), dict):
         base["dispatch_lease"] = dict(current["dispatch_lease"])
     if isinstance(current.get("dispatch_uncertain"), dict):
@@ -145,6 +147,9 @@ def init_prepared_state(
 ) -> dict[str, Any]:
     """Initialize a new schema v2 PREPARED transaction state, refusing overwrite if it exists."""
     now_iso = created_at or utc_now_iso()
+    clean_source_id = source_id.strip() if isinstance(source_id, str) and source_id.strip() else None
+    if archival_authorized and clean_source_id is None:
+        raise ValueError("archival_authorized requires a known source_id")
 
     def _init(current: dict[str, Any]) -> dict[str, Any]:
         if current or state_path.exists():
@@ -157,7 +162,7 @@ def init_prepared_state(
             "updated_at": now_iso,
             "lifecycle_state": "PREPARED",
             "block_reason": None,
-            "source_id": source_id,
+            "source_id": clean_source_id,
             "project_id": project_id,
             "backup_packet_path": backup_packet_path,
             "archival_authorized": bool(archival_authorized),
@@ -167,6 +172,8 @@ def init_prepared_state(
             "handshake": _default_handshake(),
             "closure": _default_closure(),
         }
+        if archival_authorized and clean_source_id is not None:
+            state_obj["archival_authorized_source_id"] = clean_source_id
         if isinstance(parent_handoff_id, str) and parent_handoff_id.strip():
             state_obj["parent_handoff_id"] = parent_handoff_id.strip()
         if type(chain_hop) is int and chain_hop >= 1:
@@ -383,6 +390,9 @@ def record_dispatch_uncertain(
 ) -> dict[str, Any]:
     """Persist an uncertain CreateConversation outcome to prevent blind duplicate retries."""
     now_iso = utc_now_iso()
+    clean_source_id = source_id.strip() if isinstance(source_id, str) and source_id.strip() else None
+    if archival_authorized and clean_source_id is None:
+        raise ValueError("archival_authorized requires a known source_id")
 
     def _updater(current: dict[str, Any]) -> dict[str, Any]:
         cur_state = current.get("lifecycle_state")
@@ -392,18 +402,22 @@ def record_dispatch_uncertain(
             current,
             handoff_id=handoff_id,
             chain_id=chain_id,
-            source_id=source_id,
+            source_id=clean_source_id,
             project_id=project_id,
         )
         updated = _ensure_v2_scaffold(current, now_iso)
         updated["handoff_id"] = handoff_id
         updated["chain_id"] = chain_id
-        updated["source_id"] = source_id
+        updated["source_id"] = clean_source_id
         updated["project_id"] = project_id
         updated["backup_packet_path"] = backup_packet_path
         if dispatched_packet_sha256:
             updated["dispatched_packet_sha256"] = dispatched_packet_sha256
         updated["archival_authorized"] = bool(archival_authorized)
+        if archival_authorized and clean_source_id is not None:
+            updated["archival_authorized_source_id"] = clean_source_id
+        else:
+            updated.pop("archival_authorized_source_id", None)
         updated["workspace"] = dict(workspace)
         updated["lifecycle_state"] = "BLOCKED"
         updated["block_reason"] = "dispatch_uncertain"
@@ -439,13 +453,16 @@ def record_dispatched(
 ) -> dict[str, Any]:
     """Atomically record conversation creation and transition to DISPATCHED."""
     now_iso = utc_now_iso()
+    clean_source_id = source_id.strip() if isinstance(source_id, str) and source_id.strip() else None
+    if archival_authorized and clean_source_id is None:
+        raise ValueError("archival_authorized requires a known source_id")
 
     def _updater(current: dict[str, Any]) -> dict[str, Any]:
         _check_locked_identity_conflicts(
             current,
             handoff_id=handoff_id,
             chain_id=chain_id,
-            source_id=source_id,
+            source_id=clean_source_id,
             project_id=project_id,
         )
         from_uncertain = (
@@ -465,12 +482,16 @@ def record_dispatched(
         updated = _ensure_v2_scaffold(current, now_iso)
         updated["handoff_id"] = handoff_id
         updated["chain_id"] = chain_id
-        updated["source_id"] = source_id
+        updated["source_id"] = clean_source_id
         updated["project_id"] = project_id
         updated["backup_packet_path"] = backup_packet_path
         if dispatched_packet_sha256 is not None:
             updated["dispatched_packet_sha256"] = dispatched_packet_sha256
         updated["archival_authorized"] = bool(archival_authorized)
+        if archival_authorized and clean_source_id is not None:
+            updated["archival_authorized_source_id"] = clean_source_id
+        else:
+            updated.pop("archival_authorized_source_id", None)
         updated["workspace"] = dict(workspace)
         updated["lifecycle_state"] = "DISPATCHED"
         updated["block_reason"] = None
@@ -564,13 +585,20 @@ def record_handshake(
             f"Invalid handshake status {status!r}; expected one of: {', '.join(HANDSHAKE_STATUSES)}"
         )
 
-    now_iso = utc_now_iso()
+    now_dt = datetime.now(timezone.utc)
+    now_iso = format_utc_z(now_dt)
     clean_reason = reason.strip() if isinstance(reason, str) and reason.strip() else None
 
     def _updater(current: dict[str, Any]) -> dict[str, Any]:
         cur_lc = current.get("lifecycle_state")
         if cur_lc == "ARCHIVED":
             raise ValueError("Cannot record handshake on ARCHIVED handoff transaction")
+        existing_arch_lease = current.get("archival_lease")
+        if _is_active_lease(existing_arch_lease, now_dt):
+            raise ValueError(
+                "Cannot record handshake while archival execution is in progress "
+                f"(pid={existing_arch_lease.get('pid')}, expires_at={existing_arch_lease.get('expires_at')})"
+            )
         updated = _ensure_v2_scaffold(current, now_iso)
         dest_id = (
             updated["destination"].get("id").strip()
@@ -616,6 +644,14 @@ def record_handshake(
             and existing_status in HANDSHAKE_STATUSES
         ):
             return current if current else updated
+        if (
+            source in {"planner_response", "transcript_confirm"}
+            and status == "verified"
+            and not permissions_verified
+        ):
+            raise ValueError(
+                "Cannot transition transaction to VERIFIED from transcript without verified permissions"
+            )
 
         perms_ok = bool(permissions_verified) and status == "verified"
         updated["handshake"] = {
@@ -738,7 +774,14 @@ def evaluate_closure_gates(
         if isinstance(reason, str) and reason.strip():
             pre_blockers.append(f"unsafe state: {reason.strip()}")
 
-    is_authorized = bool(authorized_flag or state.get("archival_authorized") is True)
+    persisted_auth = state.get("archival_authorized") is True
+    if persisted_auth:
+        auth_src = state.get("archival_authorized_source_id")
+        if not source_id:
+            persisted_auth = False
+        elif isinstance(auth_src, str) and auth_src.strip() and auth_src.strip() != source_id:
+            persisted_auth = False
+    is_authorized = bool(authorized_flag or persisted_auth)
     if not is_authorized:
         auth_blockers.append(
             "source archival is not authorized (pass --authorized or enable --archival-authorized)"
@@ -893,6 +936,29 @@ def record_archived(
             "blockers": [],
             "error": None,
         }
+        updated["updated_at"] = now_iso
+        return updated
+
+    return locked_update_json(state_path, _updater)
+
+
+def record_remote_archival_reconciliation(
+    state_path: Path,
+    *,
+    error: str,
+) -> dict[str, Any]:
+    """Persist confirmed remote archival truth when local state drifted after lease expiry."""
+    now_iso = utc_now_iso()
+
+    def _updater(current: dict[str, Any]) -> dict[str, Any]:
+        updated = _ensure_v2_scaffold(current, now_iso)
+        closure = dict(updated.get("closure") or _default_closure())
+        closure["remote_archived_confirmed"] = True
+        closure["remote_archived_at"] = now_iso
+        closure["reconciliation_error"] = str(error)
+        closure["error"] = str(error)
+        updated["closure"] = closure
+        updated.pop("archival_lease", None)
         updated["updated_at"] = now_iso
         return updated
 
