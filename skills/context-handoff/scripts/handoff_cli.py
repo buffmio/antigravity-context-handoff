@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified deterministic CLI for Antigravity-native context-handoff (v1.1.0)."""
+"""Unified deterministic CLI for Antigravity-native context-handoff (v1.2.0)."""
 
 from __future__ import annotations
 

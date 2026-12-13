@@ -83,7 +83,7 @@ class TestPluginBundle(unittest.TestCase):
         self.assertTrue(data["displayName"].strip())
         self.assertIsInstance(data.get("description"), str)
         self.assertTrue(data["description"].strip())
-        self.assertEqual(data.get("version"), "1.1.0")
+        self.assertEqual(data.get("version"), "1.2.0")
         self.assertEqual(data.get("license"), "MIT")
         keywords = data.get("keywords")
         self.assertIsInstance(keywords, list)
