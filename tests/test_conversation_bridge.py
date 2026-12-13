@@ -192,7 +192,7 @@ class TestConversationBridge(unittest.TestCase):
         )
 
     def test_client_connect_headers_403_permission_denied_and_no_unused_tags_param(self) -> None:
-        self.assertNotIn("tags", inspect.signature(conversation_bridge.ConversationClient.list_conversations).parameters)
+        self.assertIn("tags", inspect.signature(conversation_bridge.ConversationClient.list_conversations).parameters)
 
         conv = self.client.create_conversation(
             title="Handoff: Verify bridge",

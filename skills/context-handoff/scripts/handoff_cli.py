@@ -287,9 +287,20 @@ def _write_private_exclusive(path: Path, content: str) -> None:
 
 
 def _resolve_dirs(args: argparse.Namespace, *, need_app: bool = False) -> tuple[Path, Path | None]:
-    data_dir = resolve_plugin_data_dir(getattr(args, "data_dir", None))
-    app_dir = resolve_app_data_dir(getattr(args, "app_data_dir", None)) if need_app else None
-    return data_dir, app_dir
+    raw_data_dir = getattr(args, "data_dir", None)
+    data_dir = resolve_plugin_data_dir(raw_data_dir)
+    if not need_app:
+        return data_dir, None
+    raw_app_dir = getattr(args, "app_data_dir", None)
+    if (
+        (not isinstance(raw_app_dir, str) or not raw_app_dir.strip())
+        and not os.environ.get("ANTIGRAVITY_APP_DATA_DIR", "").strip()
+        and isinstance(raw_data_dir, str)
+        and raw_data_dir.strip()
+        and data_dir.parent.name == "plugin_data"
+    ):
+        return data_dir, data_dir.parent.parent
+    return data_dir, resolve_app_data_dir(raw_app_dir)
 
 
 def _optional_client(args: argparse.Namespace, *, disabled: bool = False) -> ConversationClient | None:
@@ -1220,8 +1231,12 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         expected_title = _clean_opt(unc_meta.get("title")) or normalize_handoff_title(args.title, val_res["sections"])
         dest_model = _clean_opt(unc_meta.get("model"))
         client = ConversationClient(address=args.ls_address, csrf_token=args.csrf_token)
+        handoff_tag = f"handoff:{handoff_id}"
         try:
-            convs = client.list_conversations()
+            try:
+                convs = client.list_conversations(project_id=project_id, tags=[handoff_tag])
+            except TypeError:
+                convs = client.list_conversations()
         except (PermissionDeniedError, ConversationServiceError) as exc:
             _emit({
                 "command": "dispatch", "handoff_id": handoff_id, "chain_id": chain_id,
@@ -1232,7 +1247,6 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             })
             return 1
 
-        handoff_tag = f"handoff:{handoff_id}"
         list_truncated = bool(getattr(client, "last_list_truncated", False))
         tag_matches: list[str] = []
         if not list_truncated:
@@ -1242,16 +1256,22 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
                 cid = _clean_opt(conv_item.get("id"))
                 if not cid or cid == source_id:
                     continue
-                tags = conv_item.get("tags")
-                if not isinstance(tags, list) or handoff_tag not in tags:
+                meta_obj = conv_item.get("metadata") if isinstance(conv_item.get("metadata"), dict) else {}
+                ann_obj = conv_item.get("annotations") if isinstance(conv_item.get("annotations"), dict) else {}
+                cfg_obj = conv_item.get("config") if isinstance(conv_item.get("config"), dict) else {}
+                merged_tags: list[str] = []
+                for raw_tag_list in (meta_obj.get("tags"), ann_obj.get("tags"), conv_item.get("tags")):
+                    if isinstance(raw_tag_list, list):
+                        for t in raw_tag_list:
+                            if isinstance(t, str) and t not in merged_tags:
+                                merged_tags.append(t)
+                if handoff_tag not in merged_tags:
                     continue
                 if any(
-                    isinstance(t, str) and t.startswith("handoff:") and t != handoff_tag
-                    for t in tags
+                    t.startswith("handoff:") and t != handoff_tag
+                    for t in merged_tags
                 ):
                     continue
-                meta_obj = conv_item.get("metadata") if isinstance(conv_item.get("metadata"), dict) else {}
-                cfg_obj = conv_item.get("config") if isinstance(conv_item.get("config"), dict) else {}
                 c_proj = (
                     _clean_opt(meta_obj.get("projectId"))
                     or _clean_opt(cfg_obj.get("projectId"))
@@ -1424,7 +1444,28 @@ def _cmd_confirm(args: argparse.Namespace) -> int:
             )
 
     expected_ws = state.get("workspace") if isinstance(state.get("workspace"), dict) else {}
-    cwd, ws_roots, portable, track_repos = _resolve_workspace_options(args, expected_ws)
+    if args.cwd is None:
+        live_cwd = Path.cwd().resolve()
+        matched_root_raw = _clean_opt(expected_ws.get("matched_root"))
+        if (
+            expected_ws.get("subdirectory_of_root") is True
+            and matched_root_raw
+            and str(live_cwd) == str(Path(matched_root_raw).expanduser().resolve())
+        ):
+            exp_cwd = expected_ws.get("cwd") or matched_root_raw
+            return _error(
+                "confirm",
+                f"Target workspace is subdirectory {exp_cwd!r} under root {matched_root_raw!r}; "
+                f"rerun confirm with explicit --cwd {exp_cwd!r}",
+                extra={"handoff_id": handoff_id, "lifecycle_state": state.get("lifecycle_state")},
+            )
+        cwd_arg_resolved = str(live_cwd)
+    else:
+        cwd_arg_resolved = args.cwd
+
+    confirm_args = argparse.Namespace(**vars(args))
+    confirm_args.cwd = cwd_arg_resolved
+    cwd, ws_roots, portable, track_repos = _resolve_workspace_options(confirm_args, expected_ws)
     observed_ws = detect_workspace_info(cwd, ws_roots, portable_projectless=portable, track_repos=track_repos)
     mismatches = compare_workspace(expected_ws, observed_ws, portable=portable)
 
@@ -1905,6 +1946,7 @@ def _build_parser() -> argparse.ArgumentParser:
     sub_app_rpc = _make_infra_parent(include_app=True, include_rpc=True, suppress_defaults=True)
     ws_parent = _make_workspace_parent(cwd_default=".")
     ws_dispatch_parent = _make_workspace_parent(cwd_default=None)
+    ws_confirm_parent = _make_workspace_parent(cwd_default=None)
     telemetry_parent = _make_telemetry_parent()
 
     root = argparse.ArgumentParser(
@@ -1939,7 +1981,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_prep.set_defaults(handler=_cmd_prepare)
 
     # 3. validate
-    p_val = sub.add_parser("validate", help="Validate a 9-section handoff packet.")
+    p_val = sub.add_parser("validate", parents=[sub_data], help="Validate a 9-section handoff packet.")
     p_val.add_argument("packet")
     p_val.add_argument("--max-chars", type=int, default=12_000)
     p_val.set_defaults(handler=_cmd_validate)
@@ -1964,7 +2006,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_disp.set_defaults(handler=_cmd_dispatch)
 
     # 5. confirm
-    p_conf = sub.add_parser("confirm", parents=[sub_data, ws_parent], help="Atomic destination workspace verification and handshake confirmation.")
+    p_conf = sub.add_parser("confirm", parents=[sub_data, ws_confirm_parent], help="Atomic destination workspace verification and handshake confirmation.")
     p_conf.add_argument("--handoff-id", required=True)
     p_conf.add_argument("--permissions-verified", action="store_true")
     p_conf.add_argument("--status", choices=HANDSHAKE_STATUSES, default=None)
@@ -1988,7 +2030,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_close.set_defaults(handler=_cmd_close_source)
 
     # 8. snapshot
-    p_snap = sub.add_parser("snapshot", help="Capture fail-closed token, occupancy, and compaction snapshot of one transcript.")
+    p_snap = sub.add_parser("snapshot", parents=[sub_data], help="Capture fail-closed token, occupancy, and compaction snapshot of one transcript.")
     p_snap.add_argument("transcript")
     p_snap.add_argument("--conversation-id", default=None)
     p_snap.add_argument("--until", default=None)
@@ -1996,7 +2038,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_snap.set_defaults(handler=_cmd_snapshot)
 
     # 9. usage
-    p_usage = sub.add_parser("usage", help="Aggregate honest token usage across distinct transcript.jsonl files.")
+    p_usage = sub.add_parser("usage", parents=[sub_data], help="Aggregate honest token usage across distinct transcript.jsonl files.")
     p_usage.add_argument("transcripts", nargs="+")
     p_usage.add_argument("--output", default=None)
     p_usage.set_defaults(handler=_cmd_usage)

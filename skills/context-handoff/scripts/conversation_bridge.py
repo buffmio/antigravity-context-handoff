@@ -9,6 +9,7 @@ import json
 import math
 import os
 import re
+import shlex
 import sys
 import time
 import urllib.error
@@ -328,6 +329,7 @@ class ConversationClient:
         *,
         project_id: str | None = None,
         include_archived: bool = False,
+        tags: list[str] | None = None,
         page_size: int = 50,
         max_pages: int = 10,
     ) -> tuple[list[dict[str, Any]], bool]:
@@ -344,6 +346,8 @@ class ConversationClient:
             }
             if project_id:
                 payload["projectId"] = project_id
+            if tags:
+                payload["tags"] = list(tags)
             if page_token:
                 payload["pageToken"] = page_token
                 seen_tokens.add(page_token)
@@ -371,6 +375,7 @@ class ConversationClient:
         *,
         project_id: str | None = None,
         include_archived: bool = False,
+        tags: list[str] | None = None,
         page_size: int = 50,
         max_pages: int = 10,
     ) -> list[dict[str, Any]]:
@@ -378,6 +383,7 @@ class ConversationClient:
         results, truncated = self._list_conversations_paged(
             project_id=project_id,
             include_archived=include_archived,
+            tags=tags,
             page_size=page_size,
             max_pages=max_pages,
         )
@@ -412,7 +418,7 @@ class ConversationClient:
         clean_id = validate_identifier(conversation_id, "conversation_id")
         annotations: dict[str, Any] = {}
         if isinstance(preserve_annotations, dict):
-            for key in ("title", "pinned"):
+            for key in ("title", "pinned", "starred", "tags", "conversationGroupId"):
                 if key in preserve_annotations:
                     annotations[key] = preserve_annotations[key]
         annotations["archived"] = True
@@ -621,6 +627,83 @@ def _iter_transcript_steps(transcript_path: Path) -> list[dict[str, Any]]:
     return steps
 
 
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+_PYTHON_BIN_RE = re.compile(r"^python[0-9.]*$", re.IGNORECASE)
+_CLI_VAR_REF_RE = re.compile(r"^\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)$")
+_CONFIRM_VALUE_FLAGS = frozenset({
+    "--handoff-id",
+    "--cwd",
+    "--workspace-root",
+    "--track-repo",
+    "--data-dir",
+    "--app-data-dir",
+    "--status",
+    "--reason",
+})
+
+
+def _segment_is_real_confirm(tokens: list[str]) -> bool:
+    idx = 0
+    while idx < len(tokens) and _ENV_ASSIGN_RE.match(tokens[idx]):
+        idx += 1
+    if idx >= len(tokens):
+        return False
+
+    first_base = Path(tokens[idx].replace("\\", "/")).name
+    cli_idx = idx
+    via_python = False
+    if _PYTHON_BIN_RE.match(first_base):
+        via_python = True
+        idx += 1
+        while idx < len(tokens) and tokens[idx].startswith("-") and tokens[idx] not in {"-h", "--help"}:
+            if tokens[idx] in {"-c", "-m"}:
+                return False
+            idx += 1
+        if idx >= len(tokens):
+            return False
+        cli_idx = idx
+
+    cli_tok = tokens[cli_idx]
+    cli_base = Path(cli_tok.replace("\\", "/")).name.lower()
+    is_handoff_cli = cli_base == "handoff_cli.py"
+    is_var_cli = via_python and bool(_CLI_VAR_REF_RE.match(cli_tok))
+    if not (is_handoff_cli or is_var_cli):
+        return False
+
+    scan = cli_idx + 1
+    found_confirm = False
+    has_handoff_id_flag = False
+    while scan < len(tokens):
+        tok = tokens[scan]
+        if tok in {"-h", "--help"}:
+            return False
+        if not found_confirm:
+            if tok == "confirm":
+                found_confirm = True
+                scan += 1
+                continue
+            if tok in _CONFIRM_VALUE_FLAGS:
+                scan += 2
+                continue
+            if tok.startswith("--"):
+                scan += 1
+                continue
+            return False
+        else:
+            if tok == "--handoff-id" or tok.startswith("--handoff-id="):
+                has_handoff_id_flag = True
+            if tok in _CONFIRM_VALUE_FLAGS:
+                scan += 2
+                continue
+            scan += 1
+
+    if not found_confirm:
+        return False
+    if is_var_cli and not has_handoff_id_flag:
+        return False
+    return True
+
+
 def _is_real_confirm_call(call: dict[str, Any]) -> bool:
     if call.get("name") != "run_command":
         return False
@@ -628,9 +711,27 @@ def _is_real_confirm_call(call: dict[str, Any]) -> bool:
     cmd_line = args.get("CommandLine") if isinstance(args, dict) else None
     if not isinstance(cmd_line, str) or not cmd_line.strip():
         return False
-    if _HELP_FLAG_RE.search(cmd_line):
-        return False
-    return bool(_REAL_CONFIRM_CMD_RE.search(cmd_line))
+    try:
+        lexer = shlex.shlex(cmd_line, posix=True, punctuation_chars=";&|")
+        lexer.whitespace_split = True
+        all_tokens = list(lexer)
+    except ValueError:
+        if _HELP_FLAG_RE.search(cmd_line):
+            return False
+        return bool(_REAL_CONFIRM_CMD_RE.search(cmd_line))
+
+    segments: list[list[str]] = []
+    cur: list[str] = []
+    for tok in all_tokens:
+        if tok in {";", "&&", "||", "|", "&"}:
+            if cur:
+                segments.append(cur)
+                cur = []
+        else:
+            cur.append(tok)
+    if cur:
+        segments.append(cur)
+    return any(_segment_is_real_confirm(seg) for seg in segments)
 
 
 def scan_destination_handshake(

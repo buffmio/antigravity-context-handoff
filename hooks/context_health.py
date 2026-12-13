@@ -25,6 +25,7 @@ if str(_SCRIPTS_DIR) not in sys.path:
 from handoff_core import (  # noqa: E402
     FAILED_STEP_STATUSES,
     IN_PROGRESS_STEP_STATUSES,
+    _infer_installed_plugin_dir_name,
     format_utc_z,
     is_burst_headroom_hit,
     is_compaction_drop,
@@ -88,6 +89,8 @@ REREAD_RATIO = 0.25
 POST_COMPACTION_REREADS_MIN = 2
 NOISE_MIN_TOKENS = 120_000
 NOISE_TRUNCATED_MIN = 3
+NOISE_LARGE_OUTPUT_BYTES = 32_768
+QC_MIN_TURN_COOLDOWN = 3
 REWIND_CHURN_MIN = 2
 REWIND_MIN_TOKENS = 100_000
 PHASE_READ_CALLS_MIN = 25
@@ -134,6 +137,10 @@ _PATH_ARG_KEYS = frozenset({
     "searchdirectory",
 })
 _STEP_TYPE_PEEK_RE = re.compile(r'"type"\s*:\s*"(PLANNER_RESPONSE|GENERIC|USER_INPUT|SYSTEM_MESSAGE|CHECKPOINT)"')
+_REAL_TOOL_TRUNCATION_RE = re.compile(
+    r"(?:The tool's output was truncated|<truncated \d+ of \d+ bytes)",
+    re.IGNORECASE,
+)
 _FAILED_EXIT_RE = re.compile(r"Command exited with code [1-9]\d*")
 _OK_EXIT_RE = re.compile(r"Command exited with code 0\b")
 _FAILED_PREFIX_RE = re.compile(
@@ -187,6 +194,9 @@ def _branch_reset_defaults() -> dict[str, Any]:
         "recent_max_delta": 0,
         "effective_burst_delta": 0,
         "last_level": 0,
+        "max_notified_level": 0,
+        "notified_this_turn": False,
+        "turns_since_qc": 0,
         "last_notified_ratio": None,
         "quality_check_emitted": False,
         "emitted_qc_reasons": [],
@@ -364,6 +374,9 @@ def _normalize_state(raw: Any, now_iso: str) -> tuple[dict[str, Any], bool]:
     raw_usage_hash = raw.get("last_usage_hash")
     last_usage_hash = raw_usage_hash if isinstance(raw_usage_hash, str) else ""
 
+    raw_max_level = _non_neg_int(raw.get("max_notified_level"))
+    max_notified_level = max(raw_max_level if raw_max_level in (0, 1, 2) else 0, last_level)
+
     return {
         "schema_version": SCHEMA_VERSION,
         "transcript_name": transcript_name,
@@ -393,6 +406,9 @@ def _normalize_state(raw: Any, now_iso: str) -> tuple[dict[str, Any], bool]:
         "effective_burst_delta": _non_neg_int(raw.get("effective_burst_delta")) or recent_max_delta,
         "skip_to_newline": raw.get("skip_to_newline") is True,
         "last_level": last_level,
+        "max_notified_level": max_notified_level,
+        "notified_this_turn": raw.get("notified_this_turn") is True,
+        "turns_since_qc": _non_neg_int(raw.get("turns_since_qc")) or 0,
         "quality_check_emitted": raw.get("quality_check_emitted") is True or bool(emitted_qc_reasons),
         "emitted_qc_reasons": emitted_qc_reasons,
         "turns_since_notice": _non_neg_int(raw.get("turns_since_notice")) or 0,
@@ -905,7 +921,39 @@ def _prune_stale_handoffs(
     return summary
 
 
-def _fingerprint_tool_call(call: dict[str, Any]) -> tuple[str, str, bool, bool]:
+def _is_artifact_path(
+    raw_path: str,
+    artifact_dir: str | None = None,
+    conv_id: str | None = None,
+) -> bool:
+    """Return True if raw_path points inside Antigravity's per-conversation artifact directory."""
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return False
+    norm = raw_path.strip().replace("\\", "/")
+    if "/.gemini/antigravity/brain/" in norm:
+        return True
+    if conv_id and f"/brain/{conv_id}/" in norm:
+        return True
+    if isinstance(artifact_dir, str) and artifact_dir.strip():
+        art_norm = artifact_dir.strip().replace("\\", "/").rstrip("/")
+        if norm == art_norm or norm.startswith(art_norm + "/"):
+            return True
+        try:
+            if Path(raw_path.strip()).expanduser().resolve().is_relative_to(
+                Path(artifact_dir.strip()).expanduser().resolve()
+            ):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def _fingerprint_tool_call(
+    call: dict[str, Any],
+    *,
+    artifact_dir: str | None = None,
+    conv_id: str | None = None,
+) -> tuple[str, str, bool, bool]:
     """Return privacy-safe (sig_hash_12, path_hash_12, is_read, is_write) for a tool call."""
     raw_name = call.get("name")
     name = raw_name.strip().lower() if isinstance(raw_name, str) else ""
@@ -917,12 +965,20 @@ def _fingerprint_tool_call(call: dict[str, Any]) -> tuple[str, str, bool, bool]:
     sig_hash = sha256_text(f"{name}:{canonical}")[:12]
 
     path_hash = ""
+    raw_target_path = ""
     for key, val in args.items():
         if isinstance(key, str) and key.lower() in _PATH_ARG_KEYS and isinstance(val, str) and val.strip():
-            path_hash = sha256_text(val.strip())[:12]
+            raw_target_path = val.strip()
+            path_hash = sha256_text(raw_target_path)[:12]
             break
 
-    return sig_hash, path_hash, name in _READ_TOOLS, name in _WRITE_TOOLS
+    is_artifact = bool(raw_target_path and _is_artifact_path(raw_target_path, artifact_dir, conv_id))
+    return (
+        sig_hash,
+        path_hash,
+        (name in _READ_TOOLS) and not is_artifact,
+        (name in _WRITE_TOOLS) and not is_artifact,
+    )
 
 
 def _is_failed_generic_step(step: dict[str, Any], *, is_read: bool = False) -> bool:
@@ -996,6 +1052,7 @@ def _apply_rewind(state: dict[str, Any], idx: int) -> None:
 
     state.update(_branch_reset_defaults())
     state["last_step_index"] = idx
+    state["planner_steps"] = min(_non_neg_int(state.get("planner_steps")) or 0, idx)
     state["rewind_count"] = (_non_neg_int(state.get("rewind_count")) or 0) + 1
     state["compaction_steps"] = kept_comp_steps
     state["compactions"] = new_compactions
@@ -1225,8 +1282,17 @@ def _fold_generic_step(state: dict[str, Any], step: dict[str, Any], raw_len: int
         return
 
     state["pending_bytes"] = (_non_neg_int(state.get("pending_bytes")) or 0) + raw_len
-    trunc = step.get("truncated_fields")
-    is_trunc = isinstance(trunc, list) and "content" in trunc
+    content_raw = step.get("content")
+    is_trunc = bool(
+        raw_len >= NOISE_LARGE_OUTPUT_BYTES
+        or (
+            isinstance(content_raw, str)
+            and (
+                len(content_raw) >= NOISE_LARGE_OUTPUT_BYTES
+                or _REAL_TOOL_TRUNCATION_RE.search(content_raw[:2048])
+            )
+        )
+    )
     rec_trunc = list(state.get("recent_truncated") or [])
     rec_trunc.append(1 if is_trunc else 0)
     state["recent_truncated"] = rec_trunc[-TRUNCATED_WINDOW:]
@@ -1261,6 +1327,9 @@ def _fold_planner_step(
     state: dict[str, Any],
     step: dict[str, Any],
     step_idx_val: int | None,
+    *,
+    artifact_dir: str | None = None,
+    conv_id: str | None = None,
 ) -> None:
     step_status = step.get("status")
     upper_status = step_status.strip().upper() if isinstance(step_status, str) else ""
@@ -1380,7 +1449,9 @@ def _fold_planner_step(
             if not isinstance(entry, dict):
                 continue
             state["tool_calls_total"] = (_non_neg_int(state.get("tool_calls_total")) or 0) + 1
-            sig_hash, path_hash, is_read, is_write = _fingerprint_tool_call(entry)
+            sig_hash, path_hash, is_read, is_write = _fingerprint_tool_call(
+                entry, artifact_dir=artifact_dir, conv_id=conv_id
+            )
             pending_q.append([sig_hash, path_hash, is_read, is_write])
             if is_write:
                 step_had_write = True
@@ -1423,7 +1494,13 @@ def _fold_planner_step(
     state["prev_step_was_read"] = step_had_read and not step_had_write
 
 
-def _tail_transcript(transcript_path: Path, state: dict[str, Any]) -> tuple[bool, bool]:
+def _tail_transcript(
+    transcript_path: Path,
+    state: dict[str, Any],
+    *,
+    artifact_dir: str | None = None,
+    conv_id: str | None = None,
+) -> tuple[bool, bool]:
     target = _resolve_tail_target(transcript_path)
     raw_entries, caught_up = _read_transcript_entries(target, state)
     saw_user_input = False
@@ -1483,7 +1560,13 @@ def _tail_transcript(transcript_path: Path, state: dict[str, Any]) -> tuple[bool
         elif upper_type == "GENERIC":
             _fold_generic_step(state, step, len(raw_entry))
         elif upper_type == "PLANNER_RESPONSE":
-            _fold_planner_step(state, step, step_idx_val)
+            _fold_planner_step(
+                state,
+                step,
+                step_idx_val,
+                artifact_dir=artifact_dir,
+                conv_id=conv_id,
+            )
         else:
             state["pending_bytes"] = (_non_neg_int(state.get("pending_bytes")) or 0) + len(raw_entry)
 
@@ -1583,10 +1666,6 @@ def _compute_level_and_reason(
     return 0, None
 
 
-def _default_plugin_data_dir() -> Path:
-    return resolve_plugin_data_dir().resolve()
-
-
 def _assess_command(conv_id: str, data_dir: Path | None = None) -> str:
     cmd = (
         f"python3 {shlex.quote(str(_CLI_PATH))} assess "
@@ -1595,7 +1674,11 @@ def _assess_command(conv_id: str, data_dir: Path | None = None) -> str:
     if data_dir is not None:
         # Omit --data-dir only when matching the un-overridden standard plugin data dir.
         std_dir = (
-            Path.home() / ".gemini" / "antigravity" / "plugin_data" / "context-handoff"
+            Path.home()
+            / ".gemini"
+            / "antigravity"
+            / "plugin_data"
+            / _infer_installed_plugin_dir_name()
         ).resolve()
         if data_dir.resolve() != std_dir:
             cmd += f" --data-dir {shlex.quote(str(data_dir))}"
@@ -1805,6 +1888,12 @@ def _decide_notification(
     thresholds = resolve_monitoring_thresholds(cfg=cfg)
     level, reason = _compute_level_and_reason(state, thresholds, effective_delta=eff_delta)
     prev_level = state["last_level"]
+    max_notified = max(_non_neg_int(state.get("max_notified_level")) or 0, prev_level)
+    if is_new_turn:
+        state["notified_this_turn"] = False
+        state["turns_since_qc"] = (_non_neg_int(state.get("turns_since_qc")) or 0) + 1
+    already_notified_turn = state.get("notified_this_turn") is True
+
     should_notify = False
     should_quality_check = False
     qc_reason = ""
@@ -1816,12 +1905,14 @@ def _decide_notification(
         qc_threshold is not None and cur_tokens is not None and cur_tokens >= qc_threshold
     )
 
-    if level > prev_level:
+    if level > max_notified:
         should_notify = True
         state["last_level"] = level
+        state["max_notified_level"] = level
         state["turns_since_notice"] = 0
     elif level >= 2:
         state["last_level"] = 2
+        state["max_notified_level"] = max(max_notified, 2)
         ratio = state["context_ratio"]
         last_notified_ratio = state["last_notified_ratio"]
         high_pressure_l2 = (
@@ -1854,46 +1945,53 @@ def _decide_notification(
                 state["turns_since_notice"] = 0
     elif level == 1:
         state["last_level"] = 1
+        state["max_notified_level"] = max(max_notified, 1)
     else:
         state["last_level"] = 0
         state["turns_since_notice"] = 0
-        new_sig = next(
-            (s for s in state["auto_signals"] if f"signal:{s}" not in emitted_qc),
-            None,
+        qc_cooldown_ok = (not emitted_qc) or (
+            (_non_neg_int(state.get("turns_since_qc")) or 0) >= QC_MIN_TURN_COOLDOWN
         )
-        if new_sig is not None:
-            should_quality_check = True
-            qc_reason = f"objective_signal:{new_sig}"
-            qc_detail = f"signals={len(state['auto_signals'])}"
-            emitted_qc.append(f"signal:{new_sig}")
-            reason = qc_reason
-        elif state.get("phase_transition_detected") and "phase_transition" not in emitted_qc:
-            should_quality_check = True
-            qc_reason = "stale_exploration_phase"
-            qc_detail = "phase=read_to_write"
-            emitted_qc.append("phase_transition")
-            reason = qc_reason
-        elif "quality_check_tokens" not in emitted_qc:
-            if qc_threshold is not None and cur_tokens is not None and cur_tokens >= qc_threshold:
+        if not already_notified_turn and qc_cooldown_ok:
+            new_sig = next(
+                (s for s in state["auto_signals"] if f"signal:{s}" not in emitted_qc),
+                None,
+            )
+            if new_sig is not None:
                 should_quality_check = True
-                qc_reason = "quality_check_tokens"
-                qc_detail = f"threshold={qc_threshold}"
-                emitted_qc.append("quality_check_tokens")
+                qc_reason = f"objective_signal:{new_sig}"
+                qc_detail = f"signals={len(state['auto_signals'])}"
+                emitted_qc.append(f"signal:{new_sig}")
                 reason = qc_reason
-        if not should_quality_check and "quality_check_steps" not in emitted_qc:
-            qc_steps = resolve_quality_check_steps(cfg=cfg)
-            if (
-                qc_steps is not None
-                and (state.get("planner_steps") or 0) >= qc_steps
-                and (cur_tokens or 0) >= QC_STEPS_MIN_TOKENS
-            ):
+            elif state.get("phase_transition_detected") and "phase_transition" not in emitted_qc:
                 should_quality_check = True
-                qc_reason = "quality_check_steps"
-                qc_detail = f"threshold_steps={qc_steps}"
-                emitted_qc.append("quality_check_steps")
+                qc_reason = "stale_exploration_phase"
+                qc_detail = "phase=read_to_write"
+                emitted_qc.append("phase_transition")
                 reason = qc_reason
+            elif "quality_check_tokens" not in emitted_qc:
+                if qc_threshold is not None and cur_tokens is not None and cur_tokens >= qc_threshold:
+                    should_quality_check = True
+                    qc_reason = "quality_check_tokens"
+                    qc_detail = f"threshold={qc_threshold}"
+                    emitted_qc.append("quality_check_tokens")
+                    reason = qc_reason
+            if not should_quality_check and "quality_check_steps" not in emitted_qc:
+                qc_steps = resolve_quality_check_steps(cfg=cfg)
+                if (
+                    qc_steps is not None
+                    and (state.get("planner_steps") or 0) >= qc_steps
+                    and (cur_tokens or 0) >= QC_STEPS_MIN_TOKENS
+                ):
+                    should_quality_check = True
+                    qc_reason = "quality_check_steps"
+                    qc_detail = f"threshold_steps={qc_steps}"
+                    emitted_qc.append("quality_check_steps")
+                    reason = qc_reason
 
     if should_notify:
+        state["notified_this_turn"] = True
+        state["turns_since_qc"] = 0
         if mark_qc_tokens and "quality_check_tokens" not in emitted_qc:
             emitted_qc.append("quality_check_tokens")
         for sig in state.get("auto_signals") or []:
@@ -1904,6 +2002,8 @@ def _decide_notification(
         if emitted_qc:
             state["quality_check_emitted"] = True
     elif should_quality_check:
+        state["notified_this_turn"] = True
+        state["turns_since_qc"] = 0
         state["emitted_qc_reasons"] = emitted_qc[:32]
         state["quality_check_emitted"] = True
 
@@ -1968,8 +2068,15 @@ def _handle_pre_invocation(payload: dict[str, Any], conv_id: str) -> dict[str, A
 
         caught_up = True
         saw_user_input = False
+        artifact_raw = payload.get("artifactDirectoryPath")
+        artifact_dir = artifact_raw.strip() if isinstance(artifact_raw, str) and artifact_raw.strip() else None
         if isinstance(transcript_raw, str) and transcript_raw.strip():
-            caught_up, saw_user_input = _tail_transcript(Path(transcript_raw).expanduser(), state)
+            caught_up, saw_user_input = _tail_transcript(
+                Path(transcript_raw).expanduser(),
+                state,
+                artifact_dir=artifact_dir,
+                conv_id=conv_id,
+            )
 
         if is_usable_model_name(model_name):
             state["model"] = model_name.strip()

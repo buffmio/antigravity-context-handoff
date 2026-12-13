@@ -219,6 +219,8 @@ _CODE_ATTR_REF_RE = re.compile(
     r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+$"
 )
 _ENV_VAR_REF_RE = re.compile(r"^\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)$")
+_UPPER_ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$")
+_FENCE_LINE_RE = re.compile(r"(?m)^\s*(?:`{3,}|~{3,})[^\n]*$")
 _PLAIN_LOWER_IDENT_RE = re.compile(r"^[a-z][a-z0-9_]*(?:[_-][a-z]+)+(?:\(\))?$")
 _PLACEHOLDER_SECRET_TOKENS: tuple[str, ...] = (
     "REDACTED",
@@ -384,6 +386,7 @@ def _is_benign_secret_match(secret_name: str, match: re.Match[str]) -> bool:
         # Benign kebab-case identifiers (all lowercase words with hyphens, no digits).
         return raw.islower() and "-" in raw and not any(ch.isdigit() for ch in raw)
 
+    quote_char: str | None = None
     if secret_name == "bearer-token":
         parts = raw.split(None, 1)
         val = parts[1].strip() if len(parts) > 1 else ""
@@ -397,6 +400,7 @@ def _is_benign_secret_match(secret_name: str, match: re.Match[str]) -> bool:
         rhs = re.split(r"[:=]", raw, maxsplit=1)[1].lstrip()
         if rhs and rhs[0] in {"'", '"', "`"}:
             is_quoted = True
+            quote_char = rhs[0]
             val = rhs[1:].rstrip(rhs[0]).strip()
         else:
             is_quoted = False
@@ -404,11 +408,16 @@ def _is_benign_secret_match(secret_name: str, match: re.Match[str]) -> bool:
 
     if not val:
         return True
-    if secret_name != "credentialed-url" and not is_quoted:
-        if _CODE_ATTR_REF_RE.match(val) or _ENV_VAR_REF_RE.match(val):
+    if secret_name != "credentialed-url":
+        if _ENV_VAR_REF_RE.match(val):
             return True
-        if _PLAIN_LOWER_IDENT_RE.match(val) and not any(ch.isdigit() for ch in val):
-            return True
+        if not is_quoted or quote_char == "`":
+            if _CODE_ATTR_REF_RE.match(val):
+                return True
+            if _PLAIN_LOWER_IDENT_RE.match(val) and not any(ch.isdigit() for ch in val):
+                return True
+            if quote_char == "`" and _UPPER_ENV_NAME_RE.match(val):
+                return True
     if val.startswith("<") and val.endswith(">"):
         return True
     if "***" in val:
@@ -497,7 +506,7 @@ def validate_packet_text(
             errors.append(f"Missing required section: {section_name}")
             continue
         body = sections[section_name]
-        if not body.strip():
+        if not body.strip() or not _FENCE_LINE_RE.sub("", body).strip():
             errors.append(f"Empty required section: {section_name}")
             continue
         prose_body = _strip_fenced_blocks(body)

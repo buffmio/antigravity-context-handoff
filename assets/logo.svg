@@ -2,7 +2,7 @@
   <style>
     .src-card { fill: #EAEAEA; }
     .src-bar { fill: #A3A3A3; }
-    .dst-card { fill: #0A0A0A; }
+    .dst-card { fill: #0A0A0A; stroke: rgba(161, 161, 170, 0.35); stroke-width: 1.5; }
     .dst-arrow { stroke: #FFFFFF; }
     @media (prefers-color-scheme: dark) {
       .src-card { fill: #262626; }

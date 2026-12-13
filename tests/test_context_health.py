@@ -1558,9 +1558,9 @@ class TestContextHealthHook(unittest.TestCase):
                 tr_np,
                 [
                     {"step_index": 1, "type": "PLANNER_RESPONSE", "model": "m-500k", "input_tokens": 130_000, "cache_read_tokens": 0},
-                    {"step_index": 2, "type": "GENERIC", "content": "big", "truncated_fields": ["content"]},
-                    {"step_index": 3, "type": "GENERIC", "content": "big", "truncated_fields": ["content"]},
-                    {"step_index": 4, "type": "GENERIC", "content": "big", "truncated_fields": ["content"]},
+                    {"step_index": 2, "type": "GENERIC", "content": "The tool's output was truncated due to being too long."},
+                    {"step_index": 3, "type": "GENERIC", "content": "The tool's output was truncated due to being too long."},
+                    {"step_index": 4, "type": "GENERIC", "content": "The tool's output was truncated due to being too long."},
                     {"step_index": 5, "type": "PLANNER_RESPONSE", "model": "m-500k", "input_tokens": 100_000, "cache_read_tokens": 0},
                     {"step_index": 6, "type": "PLANNER_RESPONSE", "model": "m-500k", "input_tokens": 140_000, "cache_read_tokens": 0},
                     {"step_index": 7, "type": "PLANNER_RESPONSE", "model": "m-500k", "input_tokens": 120_000, "cache_read_tokens": 0},
@@ -2704,6 +2704,19 @@ class TestContextHealthHook(unittest.TestCase):
                     {"step_index": 8, "type": "GENERIC", "content": "ok"},
                 ],
             )
+            # After QC cooldown (3 turns), 200K quality_check_tokens fires without being swallowed by earlier L1!
+            for turn_idx in (2, 3):
+                _run_hook(
+                    {
+                        "hookEventName": "PreInvocation",
+                        "conversationId": "conv-no-swallow",
+                        "transcriptPath": str(tr_noswallow),
+                        "modelName": "m-500k",
+                        "invocationNum": 0,
+                        "lastUserInput": f"t{turn_idx}",
+                    },
+                    env_overrides=env,
+                )
             rc_ns2, out_ns2, _, err_ns2 = _run_hook(
                 {
                     "hookEventName": "PreInvocation",
@@ -2711,7 +2724,7 @@ class TestContextHealthHook(unittest.TestCase):
                     "transcriptPath": str(tr_noswallow),
                     "modelName": "m-500k",
                     "invocationNum": 0,
-                    "lastUserInput": "t2",
+                    "lastUserInput": "t4",
                 },
                 env_overrides=env,
             )

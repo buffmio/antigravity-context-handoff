@@ -112,9 +112,9 @@ class TestV100HookHardening(unittest.TestCase):
                         {"name": "run_command", "args": {"CommandLine": "ls"}},
                     ],
                 },
-                {"step_index": 2, "type": "GENERIC", "content": "preview", "truncated_fields": ["content"]},
-                {"step_index": 3, "type": "GENERIC", "content": "preview", "truncated_fields": ["content"]},
-                {"step_index": 4, "type": "GENERIC", "content": "preview", "truncated_fields": ["content"]},
+                {"step_index": 2, "type": "GENERIC", "content": "The tool's output was truncated due to being too long.", "truncated_fields": ["content"]},
+                {"step_index": 3, "type": "GENERIC", "content": "The tool's output was truncated due to being too long.", "truncated_fields": ["content"]},
+                {"step_index": 4, "type": "GENERIC", "content": "The tool's output was truncated due to being too long.", "truncated_fields": ["content"]},
             ]
             # Full transcript omits truncated_fields and has huge raw content
             full_rows = [
