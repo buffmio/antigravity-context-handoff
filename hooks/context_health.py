@@ -195,6 +195,7 @@ def _branch_reset_defaults() -> dict[str, Any]:
         "effective_burst_delta": 0,
         "last_level": 0,
         "max_notified_level": 0,
+        "ratio_l1_notified": False,
         "notified_this_turn": False,
         "turns_since_qc": 0,
         "last_notified_ratio": None,
@@ -376,6 +377,10 @@ def _normalize_state(raw: Any, now_iso: str) -> tuple[dict[str, Any], bool]:
 
     raw_max_level = _non_neg_int(raw.get("max_notified_level"))
     max_notified_level = max(raw_max_level if raw_max_level in (0, 1, 2) else 0, last_level)
+    ratio_l1_notified = (
+        raw.get("ratio_l1_notified") is True
+        or raw.get("last_trigger_reason") in {"ratio_l1", "ratio_l2", "l1_degradation_l2"}
+    )
 
     return {
         "schema_version": SCHEMA_VERSION,
@@ -407,6 +412,7 @@ def _normalize_state(raw: Any, now_iso: str) -> tuple[dict[str, Any], bool]:
         "skip_to_newline": raw.get("skip_to_newline") is True,
         "last_level": last_level,
         "max_notified_level": max_notified_level,
+        "ratio_l1_notified": ratio_l1_notified,
         "notified_this_turn": raw.get("notified_this_turn") is True,
         "turns_since_qc": _non_neg_int(raw.get("turns_since_qc")) or 0,
         "quality_check_emitted": raw.get("quality_check_emitted") is True or bool(emitted_qc_reasons),
@@ -1045,6 +1051,8 @@ def _reset_derived_scan_state(state: dict[str, Any]) -> None:
 
 def _apply_rewind(state: dict[str, Any], idx: int) -> None:
     """Roll back derived branch telemetry when Antigravity appends a rewound USER_INPUT."""
+    prev_last_idx = _non_neg_int(state.get("last_step_index"))
+    old_steps = _non_neg_int(state.get("planner_steps")) or 0
     old_comp_steps = list(state.get("compaction_steps") or [])
     comp_base = max(0, (_non_neg_int(state.get("compactions")) or 0) - len(old_comp_steps))
     kept_comp_steps = [s for s in old_comp_steps if s < idx]
@@ -1052,7 +1060,11 @@ def _apply_rewind(state: dict[str, Any], idx: int) -> None:
 
     state.update(_branch_reset_defaults())
     state["last_step_index"] = idx
-    state["planner_steps"] = min(_non_neg_int(state.get("planner_steps")) or 0, idx)
+    if prev_last_idx is not None and prev_last_idx > 0 and idx < prev_last_idx and old_steps > 0:
+        scaled_steps = max(0, round(old_steps * idx / prev_last_idx))
+        state["planner_steps"] = min(old_steps, idx, scaled_steps)
+    else:
+        state["planner_steps"] = min(old_steps, idx)
     state["rewind_count"] = (_non_neg_int(state.get("rewind_count")) or 0) + 1
     state["compaction_steps"] = kept_comp_steps
     state["compactions"] = new_compactions
@@ -1946,6 +1958,13 @@ def _decide_notification(
     elif level == 1:
         state["last_level"] = 1
         state["max_notified_level"] = max(max_notified, 1)
+        if (
+            reason == "ratio_l1"
+            and not state.get("ratio_l1_notified")
+            and not already_notified_turn
+        ):
+            should_notify = True
+            state["turns_since_notice"] = 0
     else:
         state["last_level"] = 0
         state["turns_since_notice"] = 0
@@ -1992,6 +2011,9 @@ def _decide_notification(
     if should_notify:
         state["notified_this_turn"] = True
         state["turns_since_qc"] = 0
+        ratio_now = state["context_ratio"]
+        if reason == "ratio_l1" or (ratio_now is not None and ratio_now >= thresholds["l1_ratio"]):
+            state["ratio_l1_notified"] = True
         if mark_qc_tokens and "quality_check_tokens" not in emitted_qc:
             emitted_qc.append("quality_check_tokens")
         for sig in state.get("auto_signals") or []:

@@ -637,6 +637,8 @@ _CONFIRM_VALUE_FLAGS = frozenset({
     "--track-repo",
     "--data-dir",
     "--app-data-dir",
+    "--ls-address",
+    "--csrf-token",
     "--status",
     "--reason",
 })
@@ -712,7 +714,7 @@ def _is_real_confirm_call(call: dict[str, Any]) -> bool:
     if not isinstance(cmd_line, str) or not cmd_line.strip():
         return False
     try:
-        lexer = shlex.shlex(cmd_line, posix=True, punctuation_chars=";&|")
+        lexer = shlex.shlex(cmd_line, posix=True, punctuation_chars=";&|()")
         lexer.whitespace_split = True
         all_tokens = list(lexer)
     except ValueError:
@@ -723,7 +725,7 @@ def _is_real_confirm_call(call: dict[str, Any]) -> bool:
     segments: list[list[str]] = []
     cur: list[str] = []
     for tok in all_tokens:
-        if tok in {";", "&&", "||", "|", "&"}:
+        if tok in {";", "&&", "||", "|", "&", "(", ")"}:
             if cur:
                 segments.append(cur)
                 cur = []

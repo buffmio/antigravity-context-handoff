@@ -669,6 +669,126 @@ class TestDeepReviewFixes(unittest.TestCase):
         svg_text = (REPO_ROOT / "assets" / "logo.svg").read_text(encoding="utf-8")
         self.assertIn("stroke", svg_text.split(".dst-card", 1)[1].split("}", 1)[0])
 
+    def test_followup_new1_early_non_capacity_alert_does_not_swallow_70pct_ratio_l1(self) -> None:
+        data_dir = Path(tempfile.gettempdir()) / "dr-new1"
+        # Case A: early 10% objective_degradation_l1 -> signals clear -> later crosses 72.3% ratio_l1
+        st_a = context_health._default_state("2026-12-13T00:00:00Z")
+        st_a["model"] = "gemini-4-neon-high"
+        st_a["context_window"] = 512_000
+        st_a["last_context_tokens"] = 52_000
+        st_a["context_ratio"] = 52_000 / 512_000
+        st_a["auto_signals"] = ["tool_thrashing", "long_trajectory"]
+
+        r_early = context_health._decide_notification(
+            st_a, {}, is_new_turn=True, eff_delta=5_000, conv_id="c-new1-a", data_dir=data_dir
+        )
+        self.assertTrue(r_early)
+        self.assertIn("reason=objective_degradation_l1", r_early["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertFalse(st_a.get("ratio_l1_notified"))
+
+        # Signals clear and occupancy climbs past 70%
+        st_a["auto_signals"] = []
+        st_a["last_context_tokens"] = 370_000  # 72.3%
+        st_a["context_ratio"] = 370_000 / 512_000
+        r_cap = context_health._decide_notification(
+            st_a, {}, is_new_turn=True, eff_delta=5_000, conv_id="c-new1-a", data_dir=data_dir
+        )
+        self.assertTrue(r_cap, "70% capacity ratio_l1 must NOT be swallowed by early objective_degradation_l1")
+        self.assertIn("reason=ratio_l1", r_cap["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertTrue(st_a.get("ratio_l1_notified"))
+
+        # Subsequent turns in L1 band must NOT re-emit ratio_l1
+        r_cap_dup = context_health._decide_notification(
+            st_a, {}, is_new_turn=True, eff_delta=5_000, conv_id="c-new1-a", data_dir=data_dir
+        )
+        self.assertFalse(r_cap_dup, "ratio_l1 must fire only once")
+
+        # Case B: early 25% transient burst_headroom_l2 -> later crosses 72.3% ratio_l1
+        st_b = context_health._default_state("2026-12-13T00:00:00Z")
+        st_b["model"] = "gemini-4-neon-high"
+        st_b["context_window"] = 512_000
+        st_b["last_context_tokens"] = 128_000  # 25%
+        st_b["context_ratio"] = 128_000 / 512_000
+        r_burst = context_health._decide_notification(
+            st_b, {}, is_new_turn=True, eff_delta=310_000, conv_id="c-new1-b", data_dir=data_dir
+        )
+        self.assertTrue(r_burst)
+        self.assertIn("reason=burst_headroom_l2", r_burst["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.assertFalse(st_b.get("ratio_l1_notified"))
+
+        # Burst subsides, later grows to 72.3% ratio_l1
+        st_b["last_context_tokens"] = 370_000
+        st_b["context_ratio"] = 370_000 / 512_000
+        r_cap_b = context_health._decide_notification(
+            st_b, {}, is_new_turn=True, eff_delta=5_000, conv_id="c-new1-b", data_dir=data_dir
+        )
+        self.assertTrue(r_cap_b, "70% capacity ratio_l1 must NOT be swallowed by early low-occupancy burst_headroom_l2")
+        self.assertIn("reason=ratio_l1", r_cap_b["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+        # Case C: burst_headroom_l2 already at >=70% marks ratio_l1_notified so falling back to 72% does NOT re-emit
+        st_c = context_health._default_state("2026-12-13T00:00:00Z")
+        st_c["model"] = "gemini-4-neon-high"
+        st_c["context_window"] = 512_000
+        st_c["last_context_tokens"] = 370_000
+        st_c["context_ratio"] = 370_000 / 512_000
+        r_c1 = context_health._decide_notification(
+            st_c, {}, is_new_turn=True, eff_delta=75_000, conv_id="c-new1-c", data_dir=data_dir
+        )
+        self.assertTrue(r_c1)
+        self.assertTrue(st_c.get("ratio_l1_notified"))
+        r_c2 = context_health._decide_notification(
+            st_c, {}, is_new_turn=True, eff_delta=5_000, conv_id="c-new1-c", data_dir=data_dir
+        )
+        self.assertFalse(r_c2, "After L2 at >=70%, dropping to L1 on next turn must NOT emit ratio_l1")
+
+    def test_followup_new2_confirm_call_allows_global_rpc_flags_and_subshell_parens(self) -> None:
+        self.assertTrue(
+            conversation_bridge._is_real_confirm_call(
+                {
+                    "name": "run_command",
+                    "args": {
+                        "CommandLine": (
+                            "python3 /opt/handoff_cli.py --ls-address http://127.0.0.1:9999 "
+                            "--csrf-token tok-123 confirm --handoff-id hoff-new2 --permissions-verified"
+                        )
+                    },
+                }
+            )
+        )
+        self.assertTrue(
+            conversation_bridge._is_real_confirm_call(
+                {
+                    "name": "run_command",
+                    "args": {
+                        "CommandLine": "(python3 /opt/handoff_cli.py confirm --handoff-id hoff-new2 --permissions-verified)"
+                    },
+                }
+            )
+        )
+        # Help inside subshell must still be rejected
+        self.assertFalse(
+            conversation_bridge._is_real_confirm_call(
+                {
+                    "name": "run_command",
+                    "args": {"CommandLine": "(python3 /opt/handoff_cli.py confirm --help)"},
+                }
+            )
+        )
+
+    def test_followup_new3_apply_rewind_scales_planner_steps_proportionally(self) -> None:
+        state = context_health._default_state("2026-12-13T00:00:00Z")
+        state["last_step_index"] = 300
+        state["planner_steps"] = 62
+        context_health._apply_rewind(state, 120)
+        self.assertEqual(state["planner_steps"], 25)
+
+        # Edge: rewind to 0 yields 0
+        state2 = context_health._default_state("2026-12-13T00:00:00Z")
+        state2["last_step_index"] = 300
+        state2["planner_steps"] = 62
+        context_health._apply_rewind(state2, 0)
+        self.assertEqual(state2["planner_steps"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
