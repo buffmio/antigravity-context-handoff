@@ -1,33 +1,60 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Context Handoff logo">
+  <defs>
+    <clipPath id="src-clip">
+      <rect x="12" y="16" width="64" height="72" rx="14"/>
+    </clipPath>
+    <filter id="card-elev" x="-16%" y="-14%" width="136%" height="138%">
+      <feDropShadow dx="0" dy="4" stdDeviation="3.5" flood-color="#0B57D0" flood-opacity="0.22"/>
+    </filter>
+    <filter id="badge-elev" x="-25%" y="-25%" width="150%" height="150%">
+      <feDropShadow dx="0" dy="2" stdDeviation="2" flood-color="#0D652D" flood-opacity="0.28"/>
+    </filter>
+  </defs>
   <style>
-    .src-card { fill: #EAEAEA; }
-    .src-bar { fill: #A3A3A3; }
-    .dst-card { fill: #0A0A0A; stroke: rgba(161, 161, 170, 0.35); stroke-width: 1.5; }
+    .src-card { fill: #D3E3FD; }
+    .src-bar-primary { fill: #7CACF8; }
+    .src-bar-muted { fill: #A8C7FA; }
+    .dst-card { fill: #1A73E8; stroke: rgba(255, 255, 255, 0.16); stroke-width: 1.25; }
     .dst-arrow { stroke: #FFFFFF; }
-    @media (prefers-color-scheme: dark) {
-      .src-card { fill: #262626; }
-      .src-bar { fill: #737373; }
-      .dst-card { fill: #FAFAFA; }
-      .dst-arrow { stroke: #0A0A0A; }
-    }
+    .badge-bg { fill: #1E8E3E; stroke: #FFFFFF; stroke-width: 3; }
+    .badge-check { stroke: #FFFFFF; }
   </style>
 
-  <!-- Source context card with exact concentric 6px cutout around destination card -->
-  <path
-    class="src-card"
-    d="M26 16 L62 16 A14 14 0 0 1 76 30 L76 34 L66 34 A20 20 0 0 0 46 54 L46 88 L26 88 A14 14 0 0 1 12 74 L12 30 A14 14 0 0 1 26 16 Z"
-  />
-  <rect class="src-bar" x="24" y="29" width="28" height="5.5" rx="2.75" opacity="0.9"/>
-  <rect class="src-bar" x="24" y="42" width="18" height="5.5" rx="2.75" opacity="0.65"/>
-  <rect class="src-bar" x="24" y="55" width="14" height="5.5" rx="2.75" opacity="0.45"/>
+  <!-- Source context Material 3 tonal paper -->
+  <g clip-path="url(#src-clip)">
+    <rect class="src-card" x="12" y="16" width="64" height="72" rx="14"/>
+    <rect class="src-bar-primary" x="23" y="30" width="34" height="6" rx="3"/>
+    <rect class="src-bar-muted" x="23" y="42" width="24" height="6" rx="3"/>
+    <rect class="src-bar-muted" x="23" y="54" width="18" height="6" rx="3" opacity="0.8"/>
+    <!-- Soft cast shadow from elevated destination card -->
+    <rect x="46" y="36" width="34" height="56" rx="16" fill="#0B57D0" opacity="0.1"/>
+  </g>
 
-  <!-- Fresh destination context card -->
-  <rect class="dst-card" x="52" y="40" width="64" height="72" rx="14"/>
+  <!-- Fresh destination Material 3 primary paper -->
+  <rect class="dst-card" x="50" y="38" width="66" height="74" rx="16" filter="url(#card-elev)"/>
+  <!-- Subtle Material top edge sheen -->
+  <path
+    d="M66 38.6 H100 A15.4 15.4 0 0 1 115.4 54 V56 A15.4 15.4 0 0 0 100 40.6 H66 A15.4 15.4 0 0 0 50.6 56 V54 A15.4 15.4 0 0 1 66 38.6 Z"
+    fill="#FFFFFF"
+    opacity="0.18"
+  />
+  <!-- Handoff relay arrow -->
   <path
     class="dst-arrow"
-    d="M70 76 H97 M87 66 L98 76 L87 86"
+    d="M68 75 H96 M86 64 L97 75 L86 86"
     fill="none"
-    stroke-width="6.5"
+    stroke-width="7"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+
+  <!-- Verified green Material badge -->
+  <circle class="badge-bg" cx="106" cy="40" r="14" filter="url(#badge-elev)"/>
+  <path
+    class="badge-check"
+    d="M100.5 40.2 L104.3 44 L111.8 36.2"
+    fill="none"
+    stroke-width="3.2"
     stroke-linecap="round"
     stroke-linejoin="round"
   />
